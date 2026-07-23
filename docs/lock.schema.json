@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/aramz33/agentbase/docs/lock.schema.json",
+  "title": "agentbase.lock.json",
+  "description": "Placeholder — exhaustive schema authored in the lockfile leaf. Shape → wiki/lockfile-schema.md",
+  "type": "object",
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 1 }
+  },
+  "required": ["schemaVersion"]
+}

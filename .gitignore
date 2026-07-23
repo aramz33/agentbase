@@ -1,0 +1,8 @@
+node_modules/
+dist/
+*.tsbuildinfo
+
+# per-machine, never committed (overlay LOCAL + per-machine) → wiki/overlay-and-secrets.md
+machine.local.json
+
+.DS_Store
