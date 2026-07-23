@@ -1,4 +1,134 @@
-// Pure logic (no FS): build / parse / diff `agentbase.lock.json`.
+// Pure logic (no FS): build / parse / serialize / diff `agentbase.lock.json`.
 // The lock is a MANIFEST + drift-oracle, NOT the source of truth (skills are bytes).
-// Built in the leaves chunk. → wiki/lockfile-schema.md · LOG "sync = split by store"
-export {};
+// → wiki/lockfile-schema.md · LOG "sync = split by store"
+import type {
+  Lock,
+  LockDiff,
+  DiffSection,
+  MarketplaceEntry,
+  PluginEntry,
+  SkillRef,
+  StoreState,
+} from "./types.js";
+
+export interface BuildOptions {
+  /** override for deterministic tests; defaults to now (ISO). */
+  now?: string;
+  minWrapperVersion?: string;
+}
+
+const byName = (a: { name: string }, b: { name: string }): number =>
+  a.name.localeCompare(b.name);
+
+const pluginKey = (p: { name: string; marketplace: string }): string =>
+  `${p.name}@${p.marketplace}`;
+
+/** Map raw machine state → portable manifest. Strips absolute paths; deterministic order. */
+export function build(state: StoreState, opts: BuildOptions = {}): Lock {
+  const marketplaces: MarketplaceEntry[] = state.marketplaces
+    .map((m): MarketplaceEntry =>
+      m.sourceKind === "github"
+        ? { name: m.name, applyClass: "git-checkout", fetchUrl: `https://github.com/${m.repo}.git` }
+        : { name: m.name, applyClass: "reclone-url@sha", fetchUrl: m.url ?? "" },
+    )
+    .sort(byName);
+
+  // plugins fetch via the single path (reclone-url@sha); URL comes from their marketplace.
+  const mktUrl = new Map(marketplaces.map((m) => [m.name, m.fetchUrl]));
+  const plugins: PluginEntry[] = state.plugins
+    .map((p): PluginEntry => ({
+      name: p.name,
+      marketplace: p.marketplace,
+      gitCommitSha: p.gitCommitSha,
+      applyClass: "reclone-url@sha",
+      fetchUrl: mktUrl.get(p.marketplace) ?? "",
+      originClass: "sourced",
+      scope: p.scope,
+      version: p.version,
+    }))
+    .sort((a, b) => pluginKey(a).localeCompare(pluginKey(b)));
+
+  const skills: SkillRef[] = state.skills
+    .map((s): SkillRef => {
+      const ref: SkillRef = {
+        name: s.name,
+        // authored/no-source split needs the adapter's classifier → collapse to authored here.
+        originClass: s.lockEntry ? "sourced" : "authored",
+      };
+      if (s.lockEntry) {
+        ref.sourceUrl = s.lockEntry.sourceUrl;
+        ref.skillPath = s.lockEntry.skillPath;
+        // skillFolderHash intentionally NOT copied — agentbase recomputes at push (fork-hashing).
+      }
+      return ref;
+    })
+    .sort(byName);
+
+  return {
+    schemaVersion: 1,
+    minWrapperVersion: opts.minWrapperVersion ?? "0.1.0",
+    generatedAt: opts.now ?? new Date().toISOString(),
+    marketplaces,
+    plugins,
+    skills,
+  };
+}
+
+export function parse(json: string): Lock {
+  const obj = JSON.parse(json) as Record<string, unknown>;
+  if (!obj || typeof obj !== "object") throw new Error("lockfile.parse: not an object");
+  if (obj.schemaVersion !== 1)
+    throw new Error(`lockfile.parse: unsupported schemaVersion ${String(obj.schemaVersion)}`);
+  for (const key of ["marketplaces", "plugins", "skills"] as const) {
+    if (!Array.isArray(obj[key])) throw new Error(`lockfile.parse: missing array ${key}`);
+  }
+  return obj as unknown as Lock;
+}
+
+/** Canonical, sorted-key JSON → byte-stable commits + clean diffs. */
+export function serialize(lock: Lock): string {
+  return JSON.stringify(sortKeys(lock), null, 2) + "\n";
+}
+
+function sortKeys(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(sortKeys);
+  if (v && typeof v === "object") {
+    return Object.fromEntries(
+      Object.keys(v as Record<string, unknown>)
+        .sort()
+        .map((k) => [k, sortKeys((v as Record<string, unknown>)[k])]),
+    );
+  }
+  return v;
+}
+
+export function diff(a: Lock, b: Lock): LockDiff {
+  return {
+    marketplaces: sectionDiff(
+      a.marketplaces, b.marketplaces,
+      (m) => m.name,
+      (x, y) => x.applyClass !== y.applyClass || x.fetchUrl !== y.fetchUrl,
+    ),
+    plugins: sectionDiff(
+      a.plugins, b.plugins,
+      pluginKey,
+      (x, y) => x.gitCommitSha !== y.gitCommitSha,
+    ),
+    // skill byte-change is hash-gated → add/remove only until skillFolderHash is populated.
+    skills: sectionDiff(a.skills, b.skills, (s) => s.name, () => false),
+  };
+}
+
+function sectionDiff<T>(
+  a: T[], b: T[],
+  key: (t: T) => string,
+  changed: (x: T, y: T) => boolean,
+): DiffSection<T> {
+  const am = new Map(a.map((t) => [key(t), t]));
+  const bm = new Map(b.map((t) => [key(t), t]));
+  return {
+    added: b.filter((t) => !am.has(key(t))),
+    removed: a.filter((t) => !bm.has(key(t))),
+    changed: b.filter((t) => am.has(key(t)) && changed(am.get(key(t)) as T, t)),
+  };
+}

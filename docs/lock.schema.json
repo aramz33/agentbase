@@ -2,10 +2,67 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/aramz33/agentbase/docs/lock.schema.json",
   "title": "agentbase.lock.json",
-  "description": "Placeholder — exhaustive schema authored in the lockfile leaf. Shape → wiki/lockfile-schema.md",
+  "description": "Portable manifest + drift-oracle. NOT the source of truth: skills are bytes, plugins replay@sha. Machine-absolute paths are stripped. → wiki/lockfile-schema.md",
   "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "minWrapperVersion", "generatedAt", "marketplaces", "plugins", "skills"],
   "properties": {
-    "schemaVersion": { "type": "integer", "const": 1 }
+    "schemaVersion": { "type": "integer", "const": 1 },
+    "minWrapperVersion": { "type": "string", "description": "wrapper refuses to apply a newer lock (schema skew guard)" },
+    "generatedAt": { "type": "string", "format": "date-time" },
+    "marketplaces": { "type": "array", "items": { "$ref": "#/$defs/marketplace" } },
+    "plugins": { "type": "array", "items": { "$ref": "#/$defs/plugin" } },
+    "skills": { "type": "array", "items": { "$ref": "#/$defs/skill" } }
   },
-  "required": ["schemaVersion"]
+  "$defs": {
+    "applyClass": {
+      "type": "string",
+      "enum": ["git-checkout", "reclone-url@sha", "json-fallback"],
+      "description": "resolved + persisted AT PUSH (runtime probe fails on a fresh machine)"
+    },
+    "marketplace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "applyClass", "fetchUrl"],
+      "properties": {
+        "name": { "type": "string" },
+        "applyClass": { "$ref": "#/$defs/applyClass" },
+        "fetchUrl": { "type": "string" }
+      }
+    },
+    "plugin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "marketplace", "gitCommitSha", "applyClass", "fetchUrl", "originClass", "scope", "version"],
+      "properties": {
+        "name": { "type": "string" },
+        "marketplace": { "type": "string" },
+        "gitCommitSha": { "type": "string" },
+        "applyClass": { "$ref": "#/$defs/applyClass", "description": "v1: uniformly reclone-url@sha (single fetch path)" },
+        "fetchUrl": { "type": "string" },
+        "originClass": { "type": "string", "const": "sourced" },
+        "scope": { "type": "string" },
+        "version": { "type": "string", "description": "may be \"unknown\" = SHA-only pin" }
+      }
+    },
+    "skill": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "originClass"],
+      "properties": {
+        "name": { "type": "string" },
+        "originClass": {
+          "type": "string",
+          "enum": ["sourced", "forked", "authored", "no-source"],
+          "description": "authored/forked/no-source are byte-backed, excluded from replay"
+        },
+        "sourceUrl": { "type": "string" },
+        "skillPath": { "type": "string" },
+        "skillFolderHash": {
+          "type": "string",
+          "description": "agentbase's OWN recomputed hash, populated at push (fork-hashing) — NOT the installer's .skill-lock.json value"
+        }
+      }
+    }
+  }
 }
