@@ -106,12 +106,21 @@ export async function sync(opts: SyncOptions = {}, log = console.log, ask?: Ask)
       const prev = manifest.read(paths) ?? manifest.EMPTY;
       const next = { ...prev, lastApplied: { ...prev.lastApplied } };
       const hashOf = new Map(lock.skills.map((s) => [s.name, s.skillFolderHash]));
+      // Collected, never thrown — as in apply. A throw here would abandon the run after some
+      // skills were already swapped but before the baseline is written, so the next `sync`
+      // reads them as collisions and re-asks for choices you already made.
+      const failed: string[] = [];
       for (const name of takeTheirs) {
-        const link = store.stageAndSwapSkill(name, repo.skillDir(cfg.repoPath, name), paths);
-        const h = hashOf.get(name);
-        if (h) next.lastApplied[name] = h;
-        if (link.startsWith("skipped-")) log(`! link    ${name}  (${link.slice(8)})`);
+        try {
+          const link = store.stageAndSwapSkill(name, repo.skillDir(cfg.repoPath, name), paths);
+          const h = hashOf.get(name);
+          if (h) next.lastApplied[name] = h;
+          if (link.startsWith("skipped-")) log(`! link    ${name}  (${link.slice(8)})`);
+        } catch (e) {
+          failed.push(`${name}: ${(e as Error).message}`);
+        }
       }
+      for (const f of failed) process.stderr.write(`failed  ${f}\n`);
 
       // 2. the store's side — my bytes become the shared truth, so my hash becomes the baseline
       const outgoing = local.filter((s) => keepMine.includes(s.name) || publish.includes(s.name));
@@ -146,9 +155,12 @@ export async function sync(opts: SyncOptions = {}, log = console.log, ask?: Ask)
       }
 
       manifest.write(paths, { ...next, appliedAt: new Date().toISOString() });
-      log(`sync    ${takeTheirs.length} took theirs · ${keepMine.length} kept mine · ${publish.length} published`);
+      log(
+        `sync    ${takeTheirs.length - failed.length} took theirs · ${keepMine.length} kept mine · ` +
+          `${publish.length} published${failed.length > 0 ? ` · ${failed.length} failed` : ""}`,
+      );
       if (takeTheirs.length > 0) log("note    restart the session to load what changed");
-      return ExitCode.Clean;
+      return failed.length > 0 ? ExitCode.Drift : ExitCode.Clean;
     } finally {
       rl?.close();
     }
