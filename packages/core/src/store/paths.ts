@@ -11,6 +11,12 @@ export interface StorePaths {
   installedPlugins: string;
   knownMarketplaces: string;
   claudeJson: string;
+  /** agentbase's own per-machine state — never synced. */
+  agentbaseHome: string;
+  agentbaseConfig: string;
+  /** the cloned env repo (source, in the chezmoi sense). */
+  envRepo: string;
+  mutexPath: string;
 }
 
 export function resolveStorePaths(env: NodeJS.ProcessEnv = process.env): StorePaths {
@@ -18,6 +24,7 @@ export function resolveStorePaths(env: NodeJS.ProcessEnv = process.env): StorePa
   const agents = join(home, ".agents");
   const claude = join(home, ".claude");
   const plugins = join(claude, "plugins");
+  const agentbase = join(home, ".agentbase");
   return {
     home,
     agentsSkills: join(agents, "skills"),
@@ -27,5 +34,9 @@ export function resolveStorePaths(env: NodeJS.ProcessEnv = process.env): StorePa
     installedPlugins: join(plugins, "installed_plugins.json"),
     knownMarketplaces: join(plugins, "known_marketplaces.json"),
     claudeJson: join(home, ".claude.json"),
+    agentbaseHome: agentbase,
+    agentbaseConfig: join(agentbase, "config.json"),
+    envRepo: join(agentbase, "env"),
+    mutexPath: join(agentbase, "lock"),
   };
 }

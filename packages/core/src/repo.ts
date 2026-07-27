@@ -1,0 +1,113 @@
+// The env repo writer (I/O): skeleton + skill bytes + the tree the secret gate scans.
+// Layout → wiki/lockfile-schema.md. Bytes are the source of truth; the lock is a manifest.
+import {
+  mkdirSync,
+  writeFileSync,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  cpSync,
+} from "node:fs";
+import { join, relative, sep } from "node:path";
+import { isVolatile, type FileEntry } from "./fork-hashing.js";
+import type { SkillOnDisk } from "./types.js";
+
+export const SKILLS_DIR = "skills";
+export const PLUGIN_CACHE_DIR = "plugin-cache";
+export const LOCK_FILE = "agentbase.lock.json";
+export const META_FILE = join(".agentbase", "meta.json");
+
+const GITIGNORE = `# per-machine + LOCAL — never synced
+machine.local.json
+.DS_Store
+`;
+
+/** Idempotent. Safe to re-run on an already-initialised repo. */
+export function ensureSkeleton(repoPath: string): void {
+  mkdirSync(join(repoPath, SKILLS_DIR), { recursive: true });
+  mkdirSync(join(repoPath, PLUGIN_CACHE_DIR), { recursive: true });
+  mkdirSync(join(repoPath, ".agentbase"), { recursive: true });
+  if (!existsSync(join(repoPath, ".gitignore"))) {
+    writeFileSync(join(repoPath, ".gitignore"), GITIGNORE);
+  }
+  if (!existsSync(join(repoPath, META_FILE))) {
+    writeFileSync(
+      join(repoPath, META_FILE),
+      JSON.stringify({ schemaVersion: 1, missingSecrets: [] }, null, 2) + "\n",
+    );
+  }
+  // git will not track an empty dir; these two must survive a clone.
+  for (const d of [SKILLS_DIR, PLUGIN_CACHE_DIR]) {
+    const keep = join(repoPath, d, ".gitkeep");
+    if (!existsSync(keep)) writeFileSync(keep, "");
+  }
+}
+
+/**
+ * Mirror this machine's shared skills into `skills/`.
+ *
+ * `cpSync` with a filter — NOT a walk that rebuilds files from `readSkillFiles`. That walk
+ * drops file modes (86 executables in the real store would land non-executable on the other
+ * device) and skips symlinks. The filter keeps both and still excludes `.git`, which
+ * matters: one real skill (`humanizer`) carries a nested repo, and copying it would make git
+ * record an embedded gitlink — the skill's bytes would silently never commit.
+ *
+ * Wholesale, not union: `skills/` mirrors the pushing machine. Deliberate for v1 — a union
+ * would leave bytes unreferenced by the wholesale-rebuilt lock, i.e. invisible to a fresh
+ * machine. Revisit alongside `apply` → LOG 2026-07-27 query.
+ *
+ * ponytail: re-copies every skill each push (~22MB). Git still commits nothing when content
+ * is unchanged, so the cost is local I/O only. Hash-skip if that ever shows up in a profile.
+ */
+export function writeSkillBytes(repoPath: string, skills: readonly SkillOnDisk[]): void {
+  const dest = join(repoPath, SKILLS_DIR);
+  mkdirSync(dest, { recursive: true });
+
+  const keep = new Set(skills.map((s) => s.name));
+  for (const entry of readdirSync(dest, { withFileTypes: true })) {
+    if (entry.isDirectory() && !keep.has(entry.name)) {
+      rmSync(join(dest, entry.name), { recursive: true, force: true });
+    }
+  }
+
+  for (const skill of skills) {
+    const target = join(dest, skill.name);
+    rmSync(target, { recursive: true, force: true });
+    cpSync(skill.dir, target, {
+      recursive: true,
+      filter: (src) => {
+        const rel = relative(skill.dir, src).split(sep).join("/");
+        return rel === "" || !isVolatile(rel);
+      },
+    });
+  }
+}
+
+export function writeLock(repoPath: string, serialized: string): void {
+  writeFileSync(join(repoPath, LOCK_FILE), serialized);
+}
+
+/** The lock currently in the repo, if any. Callers compare before rewriting. */
+export function readLock(repoPath: string): string | undefined {
+  const path = join(repoPath, LOCK_FILE);
+  return existsSync(path) ? readFileSync(path, "utf8") : undefined;
+}
+
+/**
+ * Everything about to be committed, as the pure scanner's input. `.git` is excluded — the
+ * gate reviews the working tree, not git's own object store.
+ */
+export function readTree(repoPath: string): FileEntry[] {
+  const out: FileEntry[] = [];
+  const walk = (abs: string, rel: string): void => {
+    for (const d of readdirSync(abs, { withFileTypes: true })) {
+      const childRel = rel ? `${rel}/${d.name}` : d.name;
+      if (childRel === ".git" || childRel.startsWith(".git/")) continue;
+      if (d.isDirectory()) walk(join(abs, d.name), childRel);
+      else if (d.isFile()) out.push({ path: childRel, content: readFileSync(join(abs, d.name)) });
+    }
+  };
+  if (existsSync(repoPath)) walk(repoPath, "");
+  return out;
+}

@@ -1,0 +1,128 @@
+// Sandbox harness: a throwaway $HOME + a local bare remote. No network, no GitHub.
+import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+export interface Sandbox {
+  home: string;
+  remote: string;
+  cleanup: () => void;
+}
+
+/**
+ * Overriding HOME also hides ~/.gitconfig, so git would have no identity and every commit
+ * would fail. The GIT_* env vars supply one without touching the real machine.
+ */
+export function gitIdentity(): void {
+  process.env.GIT_AUTHOR_NAME = "agentbase-test";
+  process.env.GIT_AUTHOR_EMAIL = "test@agentbase.invalid";
+  process.env.GIT_COMMITTER_NAME = "agentbase-test";
+  process.env.GIT_COMMITTER_EMAIL = "test@agentbase.invalid";
+}
+
+export function sandbox(): Sandbox {
+  const root = mkdtempSync(join(tmpdir(), "agentbase-cli-"));
+  const home = join(root, "home");
+  const remote = join(root, "remote.git");
+  mkdirSync(home, { recursive: true });
+  execFileSync("git", ["init", "--bare", "-q", "-b", "main", remote]);
+
+  const prevHome = process.env.HOME;
+  process.env.HOME = home;
+  gitIdentity();
+
+  return {
+    home,
+    remote,
+    cleanup: () => {
+      process.env.HOME = prevHome;
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+/** A small but *representative* store: per-machine dir, nested .git, an executable. */
+export function seedStore(home: string): void {
+  const skills = join(home, ".agents", "skills");
+
+  mkdirSync(join(skills, "caveman"), { recursive: true });
+  writeFileSync(join(skills, "caveman", "SKILL.md"), "# caveman\n");
+
+  // per-machine: must never reach the repo
+  mkdirSync(join(skills, "learned"), { recursive: true });
+  writeFileSync(join(skills, "learned", "notes.md"), "machine-local\n");
+
+  // mirrors `humanizer` on the real store: a skill carrying a nested git repo
+  mkdirSync(join(skills, "humanizer", ".git"), { recursive: true });
+  writeFileSync(join(skills, "humanizer", ".git", "config"), "[core]\n");
+  writeFileSync(join(skills, "humanizer", "SKILL.md"), "# humanizer\n");
+
+  // mirrors the 86 executables in the real store
+  mkdirSync(join(skills, "research-lookup", "scripts"), { recursive: true });
+  writeFileSync(join(skills, "research-lookup", "SKILL.md"), "# research-lookup\n");
+  const script = join(skills, "research-lookup", "scripts", "lookup.py");
+  writeFileSync(script, "#!/usr/bin/env python3\nprint('hi')\n");
+  chmodSync(script, 0o755);
+
+  writeFileSync(
+    join(home, ".agents", ".skill-lock.json"),
+    JSON.stringify({
+      version: 3,
+      skills: {
+        caveman: {
+          source: "mattpocock/skills",
+          sourceType: "github",
+          sourceUrl: "https://github.com/mattpocock/skills.git",
+          skillPath: "skills/productivity/caveman/SKILL.md",
+          skillFolderHash: "not-ours",
+        },
+      },
+    }),
+  );
+
+  const plugins = join(home, ".claude", "plugins");
+  mkdirSync(plugins, { recursive: true });
+  writeFileSync(
+    join(plugins, "installed_plugins.json"),
+    JSON.stringify({
+      version: 2,
+      plugins: {
+        "context7@official": [
+          { scope: "user", installPath: "/abs/x", version: "unknown", gitCommitSha: "27d2b86" },
+        ],
+      },
+    }),
+  );
+  writeFileSync(
+    join(plugins, "known_marketplaces.json"),
+    JSON.stringify({
+      official: {
+        source: { source: "git", url: "https://example.invalid/official.git" },
+        installLocation: "/abs/m",
+      },
+    }),
+  );
+}
+
+/** Files tracked in the remote's committed tree. */
+export function remoteFiles(remote: string): string[] {
+  return execFileSync("git", ["-C", remote, "ls-tree", "-r", "--name-only", "main"], {
+    encoding: "utf8",
+  })
+    .split("\n")
+    .filter(Boolean);
+}
+
+/** Mode bits git recorded for a path (100644 / 100755). */
+export function remoteMode(remote: string, path: string): string {
+  const out = execFileSync("git", ["-C", remote, "ls-tree", "main", "--", path], { encoding: "utf8" });
+  return out.split(/\s+/)[0] ?? "";
+}
+
+export function remoteCommitCount(remote: string): number {
+  const out = execFileSync("git", ["-C", remote, "rev-list", "--count", "main"], { encoding: "utf8" });
+  return Number(out.trim());
+}
+
+export const quiet = (): void => {};

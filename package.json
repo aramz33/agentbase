@@ -1,11 +1,15 @@
 {
   "name": "agentbase-monorepo",
   "private": true,
-  "workspaces": ["packages/*"],
-  "engines": { "node": ">=20" },
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "build": "npm run build -w @agentbase/core && npm run build -w @agentbase/cli",
-    "test": "npm run test --workspaces --if-present",
+    "test": "npm run build && npm run test --workspaces --if-present",
     "agentbase": "node packages/cli/dist/index.js"
   },
   "devDependencies": {

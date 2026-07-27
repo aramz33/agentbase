@@ -7,6 +7,7 @@ import type {
   DiffSection,
   MarketplaceEntry,
   PluginEntry,
+  SkillOnDisk,
   SkillRef,
   StoreState,
 } from "./types.js";
@@ -15,6 +16,12 @@ export interface BuildOptions {
   /** override for deterministic tests; defaults to now (ISO). */
   now?: string;
   minWrapperVersion?: string;
+  /**
+   * Supplied by push (the adapter's `hashSkillDir`) so this module stays pure — it never
+   * touches the FS itself. Absent → refs carry no hash and the fork-guard falls back to
+   * `collision` on a machine with no baseline, which is the fail-closed direction.
+   */
+  hashOf?: (skill: SkillOnDisk) => string;
 }
 
 const byName = (a: { name: string }, b: { name: string }): number =>
@@ -58,8 +65,11 @@ export function build(state: StoreState, opts: BuildOptions = {}): Lock {
       if (s.lockEntry) {
         ref.sourceUrl = s.lockEntry.sourceUrl;
         ref.skillPath = s.lockEntry.skillPath;
-        // skillFolderHash intentionally NOT copied — agentbase recomputes at push (fork-hashing).
+        // the installer's own skillFolderHash is NEVER copied — different algorithm.
       }
+      // agentbase's own `v1:`-tagged hash, recomputed here at push time.
+      const hash = opts.hashOf?.(s);
+      if (hash) ref.skillFolderHash = hash;
       return ref;
     })
     .sort(byName);
@@ -102,6 +112,17 @@ function sortKeys(v: unknown): unknown {
   return v;
 }
 
+/**
+ * Content equality ignoring `generatedAt`, which moves on every run by construction.
+ * Without this, push commits a new lock every time it runs even when nothing changed —
+ * and on the hook path (a push per SessionEnd) the history becomes mostly no-op commits.
+ * Identical content means the snapshot did not change, so its timestamp should not either.
+ */
+export function sameContent(a: Lock, b: Lock): boolean {
+  const strip = (l: Lock): string => serialize({ ...l, generatedAt: "" });
+  return strip(a) === strip(b);
+}
+
 export function diff(a: Lock, b: Lock): LockDiff {
   return {
     marketplaces: sectionDiff(
@@ -114,8 +135,16 @@ export function diff(a: Lock, b: Lock): LockDiff {
       pluginKey,
       (x, y) => x.gitCommitSha !== y.gitCommitSha,
     ),
-    // skill byte-change is hash-gated → add/remove only until skillFolderHash is populated.
-    skills: sectionDiff(a.skills, b.skills, (s) => s.name, () => false),
+    // hash-gated: only a hash present on BOTH sides can prove a byte change. One side
+    // missing means "unknown", never "changed" — a hash-less lock must not read as churn.
+    skills: sectionDiff(
+      a.skills, b.skills,
+      (s) => s.name,
+      (x, y) =>
+        x.skillFolderHash !== undefined &&
+        y.skillFolderHash !== undefined &&
+        x.skillFolderHash !== y.skillFolderHash,
+    ),
   };
 }
 

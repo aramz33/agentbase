@@ -1,0 +1,90 @@
+// `push` — snapshot this machine into the env repo: lock + skill bytes, secret gate, ff push.
+// Order is build -> gate -> commit (ARCHITECTURE §4): a hit must block before anything is
+// committed, because a secret in git history survives deleting the file.
+import {
+  ExitCode,
+  resolveStorePaths,
+  store,
+  overlay,
+  lockfile,
+  secretScan,
+  git,
+  repo,
+  config,
+  mutex,
+} from "@agentbase/core";
+
+const PUSH_RETRIES = 3;
+
+export async function push(log = console.log): Promise<number> {
+  const paths = resolveStorePaths();
+  const cfg = config.read(paths);
+  if (!cfg) {
+    process.stderr.write("not initialised on this machine — run: agentbase init --repo <url>\n");
+    return ExitCode.Error;
+  }
+
+  return mutex.withLock(paths.mutexPath, async () => {
+    // 1. read the machine
+    const state = store.readState(paths);
+
+    // 2. drop per-machine dirs (`learned/` accumulates → pure push-noise)
+    const shared = overlay.selectShared(state.skills, (s) => store.classifySkillDir(s.name));
+    const excluded = state.skills.length - shared.length;
+
+    // 3. build the manifest, hashes recomputed here (never the installer's)
+    const lock = lockfile.build(
+      { ...state, skills: shared },
+      { hashOf: (s) => store.hashSkillDir(s.dir) },
+    );
+
+    // 4. materialise the repo. The lock is only rewritten when its CONTENT moved —
+    //    `generatedAt` alone would otherwise make every run a commit (SessionEnd fires a
+    //    push per session, so that is a junk commit per session).
+    repo.ensureSkeleton(cfg.repoPath);
+    repo.writeSkillBytes(cfg.repoPath, shared);
+    const previous = repo.readLock(cfg.repoPath);
+    const unchanged = previous !== undefined && lockfile.sameContent(lockfile.parse(previous), lock);
+    if (!unchanged) repo.writeLock(cfg.repoPath, lockfile.serialize(lock));
+    log(`lock    ${state.skills.length} skills -> ${shared.length} committed (${excluded} per-machine)`);
+    log(`        ${lock.plugins.length} plugins · ${lock.marketplaces.length} marketplaces`);
+
+    // 5. THE GATE — over what is about to be committed, before any commit exists
+    const hits = secretScan.scan(repo.readTree(cfg.repoPath));
+    if (hits.length > 0) {
+      process.stderr.write(
+        `BLOCKED — ${hits.length} possible secret(s) in the staged tree:\n` +
+          `${secretScan.format(hits)}\n\n` +
+          `nothing was committed. remove or relocate these, then push again.\n`,
+      );
+      return ExitCode.SecretBlocked;
+    }
+    log("gate    0 secret hits");
+
+    // 6. commit + push, bounded retry on a racing remote
+    const committed = await git.commitAll(cfg.repoPath, `sync: ${cfg.machineId}`);
+    if (!committed) {
+      log("push    nothing to commit — already in sync");
+      return ExitCode.Clean;
+    }
+
+    for (let attempt = 1; attempt <= PUSH_RETRIES; attempt++) {
+      const result = await git.push(cfg.repoPath);
+      if (result.code === 0) {
+        log(`push    origin ${await git.head(cfg.repoPath)}`);
+        return ExitCode.Clean;
+      }
+      const rebased = await git.pullRebase(cfg.repoPath);
+      if (rebased.code !== 0) {
+        process.stderr.write(
+          `push conflict could not be rebased automatically:\n${rebased.stderr.trim()}\n\n` +
+            `resolve interactively: agentbase sync\n`,
+        );
+        return ExitCode.Conflict;
+      }
+    }
+
+    process.stderr.write(`push failed after ${PUSH_RETRIES} attempts — resolve with: agentbase sync\n`);
+    return ExitCode.Conflict;
+  });
+}
