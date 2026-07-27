@@ -136,6 +136,50 @@ export function remoteCommitCount(remote: string): number {
   return Number(out.trim());
 }
 
+/** The env repo clone this machine works in — where the gate scans and the commit is built. */
+export function envRepo(home: string): string {
+  return join(home, ".agentbase", "env");
+}
+
+/** Empty means the clone matches HEAD: nothing staged, nothing modified, nothing untracked. */
+export function worktreeStatus(repoPath: string): string {
+  return execFileSync("git", ["-C", repoPath, "status", "--porcelain"], { encoding: "utf8" }).trim();
+}
+
+/**
+ * One token the scanner actually fires on. Shared rather than retyped: `isLiveSecret` rejects
+ * sequential runs, word-only bodies and low entropy, so an invented string quietly makes the
+ * gate a no-op and the test asserts nothing.
+ */
+export const LIVE_TOKEN = "ghp_aB3xY9zQ7mK2pL5vN8rT4wS6dF1gH0jC2eR";
+
+/**
+ * Make the bare remote reject every push while leaving fetch intact — a remote that refuses
+ * without diverging, which is what drives the retry loop past its first attempt.
+ */
+export function rejectPushes(remote: string): void {
+  const hook = join(remote, "hooks", "pre-receive");
+  mkdirSync(dirname(hook), { recursive: true });
+  writeFileSync(hook, "#!/bin/sh\necho 'rejected by test hook' >&2\nexit 1\n");
+  chmodSync(hook, 0o755);
+}
+
+/** Capture what a command wrote to stderr; restores the real stream on the returned call. */
+export function captureStderr(): { lines: () => string; restore: () => void } {
+  const real = process.stderr.write.bind(process.stderr);
+  let buf = "";
+  process.stderr.write = ((chunk: string | Uint8Array): boolean => {
+    buf += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    return true;
+  }) as typeof process.stderr.write;
+  return {
+    lines: () => buf,
+    restore: () => {
+      process.stderr.write = real;
+    },
+  };
+}
+
 export const quiet = (): void => {};
 
 /**

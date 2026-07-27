@@ -7,7 +7,18 @@ import { init } from "../src/commands/init.js";
 import { push } from "../src/commands/push.js";
 import { apply } from "../src/commands/apply.js";
 import { sync } from "../src/commands/sync.js";
-import { sandbox, seedStore, secondHome, remoteFiles, quiet, noPackages } from "./helpers.js";
+import {
+  sandbox,
+  seedStore,
+  secondHome,
+  remoteFiles,
+  remoteCommitCount,
+  envRepo,
+  worktreeStatus,
+  LIVE_TOKEN,
+  quiet,
+  noPackages,
+} from "./helpers.js";
 
 /** Feeds the picker a fixed script; fails loudly if it asks more than it was told. */
 function answers(...script: string[]): (q: string) => Promise<string> {
@@ -130,6 +141,31 @@ test("--newest resolves conflicts unattended but never publishes", async () => {
       remoteFiles(sb.remote).some((f) => f.startsWith("skills/home-only/")),
       false,
       "publishing is opt-in, --newest must not decide what to share",
+    );
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// Unlike push, sync writes the skill bytes into the env clone BEFORE the gate reads them, so a
+// hit that only returns leaves that write behind. The gate re-scans the whole tree every run,
+// so the leftover then blocks every later sync and push — over a skill nobody just touched, and
+// with no message saying where the block comes from. Exit 3 is right; the dirty clone is not.
+test("a secret blocks the sync with exit 3 and leaves the env repo as it found it", async () => {
+  const sb = sandbox();
+  try {
+    const b = await divergedB(sb, true); // mine is newer, so the picker's `a` publishes my bytes
+    await apply({}, quiet, noPackages);
+    writeFileSync(join(b, ".agents", "skills", "caveman", "creds.md"), `token: ${LIVE_TOKEN}\n`);
+    const before = remoteCommitCount(sb.remote);
+
+    assert.equal(await sync({}, quiet, answers("a")), ExitCode.SecretBlocked);
+
+    assert.equal(remoteCommitCount(sb.remote), before, "nothing may be committed");
+    assert.equal(
+      worktreeStatus(envRepo(b)),
+      "",
+      "a blocked sync must revert its own write, or it wedges every later run",
     );
   } finally {
     sb.cleanup();
