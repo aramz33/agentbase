@@ -155,10 +155,16 @@ export async function status(opts: StatusOptions = {}, log = console.log): Promi
   return clean ? ExitCode.Clean : ExitCode.Drift;
 }
 
+/**
+ * "as of the last fetch" is on BOTH branches, deliberately. `status` does not touch the
+ * network, so a machine whose clone is a commit behind still counts 0/0 until something
+ * fetches — and rendering that as "in sync with origin" would be a claim this command has no
+ * way to make. → git.aheadBehind
+ */
 function renderDivergence(d: { ahead: number; behind: number } | undefined): string {
   if (!d) return "no origin ref — never fetched";
-  if (d.ahead === 0 && d.behind === 0) return "in sync with origin";
-  return `${d.ahead} ahead · ${d.behind} behind (as of the last fetch)`;
+  const state = d.ahead === 0 && d.behind === 0 ? "even with" : `${d.ahead} ahead · ${d.behind} behind`;
+  return `${state} origin (as of the last fetch)`;
 }
 
 function tally(ops: readonly Op[]): string {

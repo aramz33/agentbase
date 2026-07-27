@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, writeFileSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { Command } from "commander";
-import { ExitCode } from "@agentbase/core";
+import { ExitCode, git } from "@agentbase/core";
 import { registerCommands } from "../src/commands/index.js";
 import { init } from "../src/commands/init.js";
 import { push } from "../src/commands/push.js";
@@ -44,7 +44,7 @@ test("the machine that just pushed is clean on every axis", async () => {
     assert.equal(await status({}, r.log), ExitCode.Clean);
     assert.match(r.text, /apply\s+nothing to do/);
     assert.match(r.text, /push\s+nothing to publish/);
-    assert.match(r.text, /in sync with origin/);
+    assert.match(r.text, /even with origin/);
   } finally {
     sb.cleanup();
   }
@@ -155,6 +155,60 @@ test("--json carries the same verdict as the rendered report", async () => {
     // nothing is installed here yet, so no skill can be classified on the fork axis
     assert.deepEqual(Object.values(out.fork).flat(), []);
     assert.deepEqual(out.pending.failed, []);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("a stale clone is pending on its own, and only after something fetched", async () => {
+  // `behind` is the one axis that flips with nothing on disk changed. It is also the one that
+  // cannot be trusted blind: status never touches the network, so the count is whatever the
+  // last fetch left behind — hence the wording, and hence this test running both sides of it.
+  const sb = sandbox();
+  try {
+    const b = await pushedFromA(sb);
+    await apply({}, quiet, noPackages);
+    // the stub package runner cannot write these; the real CLI would. Without them B reads as
+    // 2 package ops forever and `behind` could never be the sole cause of a non-zero exit.
+    const plugins = join(b, ".claude", "plugins");
+    mkdirSync(plugins, { recursive: true });
+    writeFileSync(
+      join(plugins, "installed_plugins.json"),
+      JSON.stringify({
+        version: 2,
+        plugins: {
+          "context7@official": [
+            { scope: "user", installPath: "/abs/x", version: "unknown", gitCommitSha: "27d2b86" },
+          ],
+        },
+      }),
+    );
+    writeFileSync(
+      join(plugins, "known_marketplaces.json"),
+      JSON.stringify({
+        official: {
+          source: { source: "git", url: "https://example.invalid/official.git" },
+          installLocation: "/abs/m",
+        },
+      }),
+    );
+    assert.equal(await status({}, quiet), ExitCode.Clean);
+
+    // A moves on. B's remote-tracking ref has not, so B still reads even.
+    process.env.HOME = sb.home;
+    writeFileSync(join(sb.home, ".agents", "skills", "caveman", "SKILL.md"), "# A moved on\n");
+    await push(quiet);
+    process.env.HOME = b;
+
+    const blind = recorder();
+    assert.equal(await status({}, blind.log), ExitCode.Clean);
+    assert.match(blind.text, /even with origin \(as of the last fetch\)/);
+
+    await git.git(join(b, ".agentbase", "env"), "fetch", "origin");
+    const fetched = recorder();
+    assert.equal(await status({}, fetched.log), ExitCode.Drift);
+    assert.match(fetched.text, /0 ahead · 1 behind origin/);
+    assert.match(fetched.text, /apply\s+nothing to do/); // nothing on disk moved — only the ref
   } finally {
     sb.cleanup();
   }
