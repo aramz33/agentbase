@@ -4,7 +4,15 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveStorePaths } from "../src/store/paths.js";
-import { readState, readMcpServerNames, stageAndSwapSkill } from "../src/store/claude.js";
+import {
+  readState,
+  readMcpServerNames,
+  stageAndSwapSkill,
+  readSkillFiles,
+  hashSkillDir,
+  classifySkillDir,
+} from "../src/store/claude.js";
+import { hashFolder } from "../src/fork-hashing.js";
 
 /** Seed a sandbox $HOME with a small real-store subset. */
 function seedHome(): string {
@@ -76,6 +84,48 @@ test("readMcpServerNames returns names only, both scopes, sorted", () => {
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("readSkillFiles walks nested dirs, skips volatile files, uses POSIX relative paths", () => {
+  const home = seedHome();
+  try {
+    const dir = join(home, ".agents", "skills", "caveman");
+    mkdirSync(join(dir, "references"), { recursive: true });
+    writeFileSync(join(dir, "references", "levels.md"), "full\n");
+    writeFileSync(join(dir, ".DS_Store"), "junk");
+
+    const files = readSkillFiles(dir);
+    assert.deepEqual(files.map((f) => f.path).sort(), ["SKILL.md", "references/levels.md"]);
+    // the adapter feeds the pure hasher — both sides must agree
+    assert.equal(hashSkillDir(dir), hashFolder(files));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("hashSkillDir is stable, ignores .DS_Store, and moves on a real edit", () => {
+  const home = seedHome();
+  try {
+    const dir = join(home, ".agents", "skills", "caveman");
+    const before = hashSkillDir(dir);
+    assert.equal(hashSkillDir(dir), before);
+    writeFileSync(join(dir, ".DS_Store"), "junk");
+    assert.equal(hashSkillDir(dir), before);
+    writeFileSync(join(dir, "SKILL.md"), "# caveman (hand-edited)\n");
+    assert.notEqual(hashSkillDir(dir), before);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("classifySkillDir keeps accumulating machine state out of the commit", () => {
+  assert.equal(classifySkillDir("learned"), "per-machine");
+  assert.equal(classifySkillDir("adam-vault"), "shared");
+  assert.equal(classifySkillDir("handoff"), "shared");
+});
+
+test("readSkillFiles on a missing dir is empty, not a throw", () => {
+  assert.deepEqual(readSkillFiles(join(tmpdir(), "agentbase-does-not-exist")), []);
 });
 
 test("stageAndSwapSkill writes bytes + resolvable symlink, idempotent", () => {

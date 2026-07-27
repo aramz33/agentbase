@@ -15,6 +15,8 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import type { StorePaths } from "./paths.js";
+import { hashFolder, isVolatile, type FileEntry } from "../fork-hashing.js";
+import type { Bucket } from "../overlay.js";
 import type {
   StoreState,
   SkillOnDisk,
@@ -41,6 +43,39 @@ export function readSkills(paths: StorePaths): SkillOnDisk[] {
       lockEntry: lockSkills[d.name],
     }))
     .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
+ * Skill dirs that accumulate machine-local state — synced they would be pure push-noise.
+ * `learned/` is a TOP-LEVEL skill dir on a real store, so the exclusion is dir-level.
+ * Claude-specific knowledge, hence adapter-side: overlay only layers → wiki/overlay-and-secrets.md
+ */
+const PER_MACHINE_SKILL_DIRS = new Set(["learned"]);
+
+export function classifySkillDir(name: string): Bucket {
+  return PER_MACHINE_SKILL_DIRS.has(name) ? "per-machine" : "shared";
+}
+
+/** Walk a skill dir into the pure hasher's input. Volatile files never reach it. */
+export function readSkillFiles(dir: string): FileEntry[] {
+  const out: FileEntry[] = [];
+  const walk = (abs: string, rel: string): void => {
+    for (const d of readdirSync(abs, { withFileTypes: true })) {
+      const childRel = rel ? `${rel}/${d.name}` : d.name;
+      if (isVolatile(childRel)) continue;
+      // ponytail: symlinks inside a skill dir are skipped, not followed — no cycle handling
+      // until a real skill ships one.
+      if (d.isDirectory()) walk(join(abs, d.name), childRel);
+      else if (d.isFile()) out.push({ path: childRel, content: readFileSync(join(abs, d.name)) });
+    }
+  };
+  if (existsSync(dir)) walk(dir, "");
+  return out;
+}
+
+/** The fingerprint agentbase records and compares → fork-guard. */
+export function hashSkillDir(dir: string): string {
+  return hashFolder(readSkillFiles(dir));
 }
 
 /** Flatten `name@marketplace` → one instance (prefer user scope). */
