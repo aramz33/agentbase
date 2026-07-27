@@ -2,9 +2,22 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { ExitCode, mutex } from "@agentbase/core";
 import { init } from "../src/commands/init.js";
 import { push } from "../src/commands/push.js";
-import { sandbox, seedStore, remoteFiles, remoteMode, remoteCommitCount, quiet } from "./helpers.js";
+import {
+  sandbox,
+  seedStore,
+  remoteFiles,
+  remoteMode,
+  remoteCommitCount,
+  commitToRemote,
+  rejectPushes,
+  captureStderr,
+  envRepo,
+  LIVE_TOKEN,
+  quiet,
+} from "./helpers.js";
 
 const lockOf = (home: string) =>
   JSON.parse(readFileSync(join(home, ".agentbase", "env", "agentbase.lock.json"), "utf8"));
@@ -116,14 +129,115 @@ test("a planted secret blocks the push with exit 3 and commits nothing", async (
     const before = remoteCommitCount(sb.remote);
 
     mkdirSync(join(sb.home, ".agents", "skills", "leaky"), { recursive: true });
-    writeFileSync(
-      join(sb.home, ".agents", "skills", "leaky", "SKILL.md"),
-      "token: ghp_aB3xY9zQ7mK2pL5vN8rT4wS6dF1gH0jC2eR\n",
-    );
+    writeFileSync(join(sb.home, ".agents", "skills", "leaky", "SKILL.md"), `token: ${LIVE_TOKEN}\n`);
 
     assert.equal(await push(quiet), 3);
     assert.equal(remoteCommitCount(sb.remote), before);
     assert.equal(remoteFiles(sb.remote).some((f) => f.startsWith("skills/leaky/")), false);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// The gate reads the whole repo, not `skills/` — but every gate test until now planted its
+// token inside a skill, so the rest of the tree was scanned by nobody.
+test("a secret outside skills/ blocks the push just the same", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+    const before = remoteCommitCount(sb.remote);
+
+    writeFileSync(join(envRepo(sb.home), "plugin-cache", "notes.md"), `token: ${LIVE_TOKEN}\n`);
+
+    assert.equal(await push(quiet), ExitCode.SecretBlocked);
+    assert.equal(remoteCommitCount(sb.remote), before);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// The single-flight guarantee, from the caller's side. One process cannot contend for its own
+// lock, so the holder is planted — and our own pid is by definition alive, which is exactly
+// what separates a held lock from one a killed session left behind.
+test("a lock held by a live process refuses the run instead of racing it", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    const lock = join(sb.home, ".agentbase", "lock");
+    writeFileSync(lock, String(process.pid));
+
+    await assert.rejects(push(quiet), (e: unknown) => e instanceof mutex.Busy);
+
+    assert.equal(readFileSync(lock, "utf8"), String(process.pid), "the holder's lock must survive");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("a lock naming no live holder is reclaimed, not obeyed forever", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    // what a SIGKILL mid-write leaves: the file exists, its holder does not
+    writeFileSync(join(sb.home, ".agentbase", "lock"), "");
+
+    assert.equal(await push(quiet), ExitCode.Clean);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// The retry loop had never iterated past its first attempt. A remote that refuses every push
+// without ever diverging makes each rebase a no-op success, so nothing but the attempt budget
+// can end the loop.
+test("a remote that refuses every push gives up on the retry budget", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+    const before = remoteCommitCount(sb.remote);
+
+    rejectPushes(sb.remote);
+    writeFileSync(join(sb.home, ".agents", "skills", "caveman", "SKILL.md"), "# changed\n");
+
+    const err = captureStderr();
+    try {
+      assert.equal(await push(quiet), ExitCode.Conflict);
+    } finally {
+      err.restore();
+    }
+    assert.match(err.lines(), /after 3 attempts/);
+    assert.equal(remoteCommitCount(sb.remote), before);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// The loop's other exit: the remote genuinely moved, and onto bytes this machine also changed.
+// Rebasing that is a decision, so push must hand it to `sync` rather than pick a side.
+test("a push onto an incompatibly moved remote stops and points at sync", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+
+    commitToRemote(sb.remote, "skills/caveman/SKILL.md", "# from another machine\n");
+    writeFileSync(join(sb.home, ".agents", "skills", "caveman", "SKILL.md"), "# from here\n");
+
+    const err = captureStderr();
+    try {
+      assert.equal(await push(quiet), ExitCode.Conflict);
+    } finally {
+      err.restore();
+    }
+    assert.match(err.lines(), /could not be rebased automatically/);
+    assert.match(err.lines(), /agentbase sync/);
   } finally {
     sb.cleanup();
   }

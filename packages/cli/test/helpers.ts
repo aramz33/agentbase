@@ -159,6 +159,21 @@ export function worktreeStatus(repoPath: string): string {
 export const LIVE_TOKEN = "ghp_aB3xY9zQ7mK2pL5vN8rT4wS6dF1gH0jC2eR";
 
 /**
+ * A change that reaches the remote from somewhere that is not this machine — the other device
+ * in a two-machine race, without standing up a second store for it.
+ */
+export function commitToRemote(remote: string, path: string, content: string): void {
+  const work = mkdtempSync(join(tmpdir(), "agentbase-other-"));
+  execFileSync("git", ["clone", "-q", remote, work]);
+  mkdirSync(dirname(join(work, path)), { recursive: true });
+  writeFileSync(join(work, path), content);
+  execFileSync("git", ["-C", work, "add", "-A"]);
+  execFileSync("git", ["-C", work, "commit", "-q", "-m", "from another machine"]);
+  execFileSync("git", ["-C", work, "push", "-q", "origin", "main"]);
+  rmSync(work, { recursive: true, force: true });
+}
+
+/**
  * Make the bare remote reject every push while leaving fetch intact — a remote that refuses
  * without diverging, which is what drives the retry loop past its first attempt.
  */
