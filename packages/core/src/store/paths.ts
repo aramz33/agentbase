@@ -8,6 +8,8 @@ export interface StorePaths {
   skillLock: string;
   claudeSkills: string;
   pluginsDir: string;
+  /** marketplace checkouts; `doctor` compares them against `known_marketplaces.json`. */
+  marketplacesDir: string;
   installedPlugins: string;
   knownMarketplaces: string;
   claudeJson: string;
@@ -33,6 +35,7 @@ export function resolveStorePaths(env: NodeJS.ProcessEnv = process.env): StorePa
     skillLock: join(agents, ".skill-lock.json"),
     claudeSkills: join(claude, "skills"),
     pluginsDir: plugins,
+    marketplacesDir: join(plugins, "marketplaces"),
     installedPlugins: join(plugins, "installed_plugins.json"),
     knownMarketplaces: join(plugins, "known_marketplaces.json"),
     claudeJson: join(home, ".claude.json"),

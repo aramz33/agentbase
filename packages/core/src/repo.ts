@@ -79,6 +79,19 @@ export function writeSkillBytes(repoPath: string, skills: readonly SkillOnDisk[]
   }
 }
 
+export interface Meta {
+  schemaVersion: 1;
+  /** values the overlay stripped before committing — `doctor`'s re-entry checklist. */
+  missingSecrets: string[];
+}
+
+export function readMeta(repoPath: string): Meta | undefined {
+  const path = join(repoPath, META_FILE);
+  if (!existsSync(path)) return undefined;
+  const m = JSON.parse(readFileSync(path, "utf8")) as Meta;
+  return m.schemaVersion === 1 ? m : undefined;
+}
+
 /** Where a skill's bytes live in the repo. The `apply` direction's only path builder. */
 export function skillDir(repoPath: string, name: string): string {
   return join(repoPath, SKILLS_DIR, name);

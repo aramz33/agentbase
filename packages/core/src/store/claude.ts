@@ -128,6 +128,27 @@ export function readPlugins(paths: StorePaths): InstalledPlugin[] {
   );
 }
 
+/**
+ * Skill names an installed plugin already surfaces (Claude Code namespaces them
+ * `<plugin>:<name>`). A store skill with no `~/.claude/skills` entry is therefore not
+ * automatically invisible — on the real store 8 of the 32 unlinked dirs arrive this way.
+ *
+ * Directory presence is a proxy, not proof: whether Claude Code registers a skill also
+ * depends on its `SKILL.md` frontmatter, which is the installer's contract to read, not ours.
+ * `verification-loop` ships a frontmatter-less SKILL.md and is not surfaced. → doctor
+ */
+export function readPluginSkillNames(paths: StorePaths): Set<string> {
+  const names = new Set<string>();
+  for (const p of readPlugins(paths)) {
+    const dir = join(p.installPath, "skills");
+    if (!existsSync(dir)) continue;
+    for (const d of readdirSync(dir, { withFileTypes: true })) {
+      if (d.isDirectory() && !d.name.startsWith(".")) names.add(d.name);
+    }
+  }
+  return names;
+}
+
 export function readMarketplaces(paths: StorePaths): Marketplace[] {
   const data = readJson(paths.knownMarketplaces);
   if (!data) return [];
@@ -143,6 +164,30 @@ export function readMarketplaces(paths: StorePaths): Marketplace[] {
       };
     })
     .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
+ * Names under `~/.claude/skills` — the link layer, not the store.
+ *
+ * Symlinks are kept, not resolved-then-filtered: `readdir` reports them by lstat, so a
+ * DANGLING link still answers `isSymbolicLink()`, and that is precisely what `doctor` hunts.
+ * Plain files are dropped — a stray note in there is not a skill, and hashing it would throw.
+ */
+export function readClaudeSkillNames(paths: StorePaths): string[] {
+  if (!existsSync(paths.claudeSkills)) return [];
+  return readdirSync(paths.claudeSkills, { withFileTypes: true })
+    .filter((d) => (d.isDirectory() || d.isSymbolicLink()) && !d.name.startsWith("."))
+    .map((d) => d.name)
+    .sort();
+}
+
+/** Marketplace checkouts on disk. Orphans = these minus `known_marketplaces.json`. */
+export function readMarketplaceDirs(paths: StorePaths): string[] {
+  if (!existsSync(paths.marketplacesDir)) return [];
+  return readdirSync(paths.marketplacesDir, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && !d.name.startsWith("."))
+    .map((d) => d.name)
+    .sort();
 }
 
 export function readState(paths: StorePaths): StoreState {
@@ -204,6 +249,56 @@ function resolve(path: string): string | undefined {
   }
 }
 
+/** What `~/.claude/skills/<name>` currently is, relative to its store twin. */
+export type LinkState =
+  /** already resolves to the store copy. */
+  | "ok"
+  /** no entry at all — on the real store, 32 skills. */
+  | "missing"
+  /** a symlink resolving to nothing. */
+  | "dangling"
+  /** a symlink into a store we manage, but not at this skill. */
+  | "stale"
+  /** a symlink somewhere else entirely — someone else owns it (`candidature`). */
+  | "foreign"
+  /** a real directory whose bytes differ from the store copy. */
+  | "divergent"
+  /** a real directory whose bytes match — a copy where a link belongs. */
+  | "copy";
+
+/**
+ * Read-only classifier — the single comparison both `ensureSymlink` and `doctor` ask.
+ *
+ * Compared by realpath, not by readlink string: a relative link, or /tmp vs /private/tmp,
+ * resolves to the same inode while comparing unequal, and would be replaced for nothing.
+ */
+export function inspectLink(name: string, paths: StorePaths): LinkState {
+  const link = join(paths.claudeSkills, name);
+  const target = join(paths.agentsSkills, name);
+
+  let st;
+  try {
+    st = lstatSync(link);
+  } catch {
+    return "missing";
+  }
+
+  if (!st.isSymbolicLink()) {
+    return hashSkillDir(link) === hashSkillDir(target) ? "copy" : "divergent";
+  }
+
+  const dest = resolve(link);
+  if (dest === undefined) return "dangling";
+  const realTarget = resolve(target);
+  if (realTarget !== undefined && dest === realTarget) return "ok";
+
+  // Ours to fix only if it already points inside a store we manage.
+  const stores = [resolve(paths.agentsSkills), resolve(paths.claudeSkills)].filter(
+    (s): s is string => s !== undefined,
+  );
+  return stores.some((root) => dest.startsWith(root + "/")) ? "stale" : "foreign";
+}
+
 /**
  * Point ~/.claude/skills/<name> at ~/.agents/skills/<name> — but never at the cost of
  * something we do not own.
@@ -214,38 +309,21 @@ function resolve(path: string): string | undefined {
  * Obsidian vault — silently repointed. Neither is apply's call to make; a divergent copy is a
  * messy config, and cleanup belongs to `doctor`, deliberately. → LOG 2026-07-27
  *
- * Compared by realpath, not by readlink string: a relative link, or /tmp vs /private/tmp,
- * resolves to the same inode while comparing unequal, and would be replaced for nothing.
+ * `dangling` collapses into `skipped-foreign` rather than being repaired: apply only reaches
+ * here for a skill it has just written, so the target exists — a broken link sitting at that
+ * name is someone else's artifact. `doctor` reads `inspectLink` and reports the two apart.
  */
 export function ensureSymlink(name: string, paths: StorePaths): LinkResult {
   const link = join(paths.claudeSkills, name);
   const target = join(paths.agentsSkills, name);
   mkdirSync(paths.claudeSkills, { recursive: true });
 
-  let st;
-  try {
-    st = lstatSync(link);
-  } catch {
-    symlinkSync(target, link);
-    return "linked";
-  }
+  const state = inspectLink(name, paths);
+  if (state === "ok") return "already";
+  if (state === "divergent") return "skipped-divergent";
+  if (state === "foreign" || state === "dangling") return "skipped-foreign";
 
-  const realTarget = resolve(target);
-
-  if (st.isSymbolicLink()) {
-    const dest = resolve(link);
-    if (dest !== undefined && realTarget !== undefined && dest === realTarget) return "already";
-    // Ours to fix only if it already points inside a store we manage.
-    const stores = [resolve(paths.agentsSkills), resolve(paths.claudeSkills)].filter(
-      (s): s is string => s !== undefined,
-    );
-    const ours = dest !== undefined && stores.some((root) => dest.startsWith(root + "/"));
-    if (!ours) return "skipped-foreign";
-  } else if (hashSkillDir(link) !== hashSkillDir(target)) {
-    return "skipped-divergent";
-  }
-
-  rmSync(link, { recursive: true, force: true });
+  if (state !== "missing") rmSync(link, { recursive: true, force: true });
   symlinkSync(target, link);
   return "linked";
 }

@@ -21,6 +21,7 @@ export * as store from "./store/claude.js";
 export * as packages from "./store/plugins.js";
 export { resolveStorePaths } from "./store/paths.js";
 export type { StorePaths } from "./store/paths.js";
+export type { LinkState, LinkResult } from "./store/claude.js";
 
 // I/O — env repo, git, per-machine state, single-flight
 export * as git from "./git.js";
@@ -29,4 +30,5 @@ export * as config from "./config.js";
 export * as manifest from "./manifest.js";
 export * as mutex from "./mutex.js";
 export type { Config } from "./config.js";
+export type { Meta } from "./repo.js";
 export type { ResultManifest } from "./manifest.js";
