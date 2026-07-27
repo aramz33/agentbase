@@ -131,6 +131,11 @@ export function remoteMode(remote: string, path: string): string {
   return out.split(/\s+/)[0] ?? "";
 }
 
+/** Content of a path as the remote actually committed it, not as the clone left it. */
+export function remoteFile(remote: string, path: string): string {
+  return execFileSync("git", ["-C", remote, "show", `main:${path}`], { encoding: "utf8" });
+}
+
 export function remoteCommitCount(remote: string): number {
   const out = execFileSync("git", ["-C", remote, "rev-list", "--count", "main"], { encoding: "utf8" });
   return Number(out.trim());

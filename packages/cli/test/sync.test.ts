@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync, mkdirSync, utimesSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ExitCode } from "@agentbase/core";
 import { init } from "../src/commands/init.js";
@@ -12,6 +14,7 @@ import {
   seedStore,
   secondHome,
   remoteFiles,
+  remoteFile,
   remoteCommitCount,
   envRepo,
   worktreeStatus,
@@ -141,6 +144,129 @@ test("--newest resolves conflicts unattended but never publishes", async () => {
       remoteFiles(sb.remote).some((f) => f.startsWith("skills/home-only/")),
       false,
       "publishing is opt-in, --newest must not decide what to share",
+    );
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// `enter` is the default path, already covered above. These are the explicit keys, and the
+// point of them is that they must beat the default — otherwise the picker is an expensive way
+// to print what newest-wins was going to do anyway.
+test("`a` keeps mine even when theirs is the newer side", async () => {
+  const sb = sandbox();
+  try {
+    const b = await divergedB(sb, false); // theirs is newer, so the default points at theirs
+    await apply({}, quiet, noPackages);
+    const mine = join(b, ".agents", "skills", "caveman", "SKILL.md");
+
+    assert.equal(await sync({}, quiet, answers("a")), ExitCode.Clean);
+
+    assert.equal(readFileSync(mine, "utf8"), "# B's own caveman\n", "my side must survive");
+    assert.equal(remoteFile(sb.remote, "skills/caveman/SKILL.md"), "# B's own caveman\n");
+    assert.equal(await sync({}, quiet, answers()), ExitCode.Clean, "the choice must stick");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("`b` takes theirs even when mine is the newer side", async () => {
+  const sb = sandbox();
+  try {
+    const b = await divergedB(sb, true); // mine is newer, so the default points at mine
+    await apply({}, quiet, noPackages);
+    const mine = join(b, ".agents", "skills", "caveman", "SKILL.md");
+
+    assert.equal(await sync({}, quiet, answers("b")), ExitCode.Clean);
+
+    assert.equal(readFileSync(mine, "utf8"), "# caveman\n", "A's bytes must have won");
+    assert.equal(await sync({}, quiet, answers()), ExitCode.Clean, "the choice must stick");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("`d` and an unknown key re-prompt rather than decide", async () => {
+  const sb = sandbox();
+  try {
+    const b = await divergedB(sb, false); // theirs is newer: falling through would erase mine
+    await apply({}, quiet, noPackages);
+    const mine = join(b, ".agents", "skills", "caveman", "SKILL.md");
+
+    // `d` prints a diff, `z` is not a key. Both must loop back, leaving the `a` behind them to
+    // decide. Either one falling through to the default would take theirs and lose my bytes.
+    assert.equal(await sync({}, quiet, answers("d", "z", "a")), ExitCode.Clean);
+
+    assert.equal(readFileSync(mine, "utf8"), "# B's own caveman\n");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+/**
+ * sync.ts documents this as the reason the diff key ignores the exit code. It is the one claim
+ * in that file resting on git's behaviour rather than on ours, so it is asserted rather than
+ * trusted: were git to stop exiting 1 here, the comment would be the thing that is wrong.
+ */
+test("git diff --no-index exits 1 on a difference, which is every conflict", () => {
+  const dir = mkdtempSync(join(tmpdir(), "agentbase-diff-"));
+  try {
+    writeFileSync(join(dir, "mine"), "a\n");
+    writeFileSync(join(dir, "theirs"), "b\n");
+    const differs = spawnSync("git", ["diff", "--no-index", join(dir, "theirs"), join(dir, "mine")]);
+    assert.equal(differs.status, 1);
+    const same = spawnSync("git", ["diff", "--no-index", join(dir, "mine"), join(dir, "mine")]);
+    assert.equal(same.status, 0, "and 0 when they match — so 1 really does mean `differs`");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("publish `pick` decides skill by skill", async () => {
+  const sb = sandbox();
+  try {
+    const b = await divergedB(sb, false);
+    await apply({}, quiet, noPackages);
+    for (const name of ["home-only-a", "home-only-b"]) {
+      mkdirSync(join(b, ".agents", "skills", name), { recursive: true });
+      writeFileSync(join(b, ".agents", "skills", name, "SKILL.md"), `# ${name}\n`);
+    }
+
+    // skip the conflict, then answer the two publish rows independently
+    assert.equal(await sync({}, quiet, answers("s", "pick", "y", "n")), ExitCode.Clean);
+
+    const tracked = remoteFiles(sb.remote);
+    assert.ok(tracked.includes("skills/home-only-a/SKILL.md"));
+    assert.equal(
+      tracked.some((f) => f.startsWith("skills/home-only-b/")),
+      false,
+      "`pick` that published everything would be `y` with extra keystrokes",
+    );
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// sync builds its side of the lock from skills alone — it hands `mergeUnion` a build with
+// empty plugins and marketplaces — so on this path both sections can only come from what the
+// repo already held. If the union ever stopped carrying them, resolving one skill conflict
+// would silently strip every plugin the fleet knew about.
+test("a sync that publishes keeps the plugins and marketplaces it never built", async () => {
+  const sb = sandbox();
+  try {
+    const b = await divergedB(sb, true);
+    await apply({}, quiet, noPackages);
+
+    assert.equal(await sync({}, quiet, answers("a")), ExitCode.Clean);
+
+    const lock = JSON.parse(readFileSync(join(envRepo(b), "agentbase.lock.json"), "utf8"));
+    assert.deepEqual(
+      lock.plugins.map((p: { name: string; marketplace: string }) => `${p.name}@${p.marketplace}`),
+      ["context7@official"],
+    );
+    assert.deepEqual(
+      lock.marketplaces.map((m: { name: string }) => m.name),
+      ["official"],
     );
   } finally {
     sb.cleanup();
