@@ -9,6 +9,7 @@ import {
   store,
   lockfile,
   applyPlan,
+  packages,
   git,
   repo,
   config,
@@ -23,7 +24,21 @@ export interface ApplyOptions {
   dryRun?: boolean;
 }
 
-export async function apply(opts: ApplyOptions = {}, log = console.log): Promise<number> {
+/**
+ * The two shell-outs, injectable for the same reason `log` is: a test must never be able to
+ * run `claude plugin install` for real. The sandbox only redirects HOME for agentbase's own
+ * path resolution — a child process would still install against the developer's machine.
+ */
+export interface PackageRunner {
+  ensureMarketplace(fetchUrl: string): Promise<void>;
+  installPlugin(id: string): Promise<void>;
+}
+
+export async function apply(
+  opts: ApplyOptions = {},
+  log = console.log,
+  pkg: PackageRunner = packages,
+): Promise<number> {
   const paths = resolveStorePaths();
   const cfg = config.read(paths);
   if (!cfg) {
@@ -72,9 +87,24 @@ export async function apply(opts: ApplyOptions = {}, log = console.log): Promise
     const counts = tally(ops);
     log(`plan    ${counts.line}`);
 
+    // 2b. the package reconciler plans off the same lock. Computed before the dry-run exit so
+    //     `--dry-run` reports both halves, not just the skills.
+    const pluginOps = applyPlan.computePluginPlan({
+      marketplaces: lock.marketplaces,
+      plugins: lock.plugins,
+      haveMarketplaces: new Set(store.readMarketplaces(paths).map((m) => m.name)),
+      havePlugins: new Set(store.readPlugins(paths).map((p) => `${p.name}@${p.marketplace}`)),
+    });
+    const missingMkt = pluginOps.filter((o) => o.kind === "marketplace").length;
+    const missingPlugins = pluginOps.length - missingMkt;
+    log(
+      `pkg     ${pluginOps.length === 0 ? "nothing to do" : `${missingMkt} marketplace · ${missingPlugins} plugin`}`,
+    );
+
     if (opts.dryRun) {
       if (ops.length > 0) log(applyPlan.render(ops));
-      return ops.length > 0 ? ExitCode.Drift : ExitCode.Clean;
+      for (const o of pluginOps) log(`+ ${o.kind.padEnd(11)} ${o.name}`);
+      return ops.length + pluginOps.length > 0 ? ExitCode.Drift : ExitCode.Clean;
     }
 
     // 3. execute the writes
@@ -113,6 +143,23 @@ export async function apply(opts: ApplyOptions = {}, log = console.log): Promise
     }
     manifest.write(paths, next);
 
+    // 5. packages. Kept out of the result manifest — that file is the fork baseline for skill
+    //    bytes, and the CLI's own json already records what is installed. One bad plugin must
+    //    not abort the rest, so failures are collected and reported, never thrown.
+    const pkgFailed: string[] = [];
+    let installed = 0;
+    for (const op of pluginOps) {
+      try {
+        if (op.kind === "marketplace") await pkg.ensureMarketplace(op.arg);
+        else await pkg.installPlugin(op.arg);
+        installed++;
+      } catch (e) {
+        pkgFailed.push(`${op.name}: ${(e as Error).message}`);
+      }
+    }
+    if (pluginOps.length > 0) log(`pkg     ${installed} installed · ${pkgFailed.length} failed`);
+    for (const f of pkgFailed) process.stderr.write(`failed  ${f}\n`);
+
     log(`apply   ${written} written · ${next.failed.length} failed`);
     for (const line of [...flagged, ...ops.filter((o) => o.kind === "skip").map(renderSkip)]) {
       log(line);
@@ -120,9 +167,11 @@ export async function apply(opts: ApplyOptions = {}, log = console.log): Promise
     if (next.failed.length > 0) {
       for (const f of next.failed) process.stderr.write(`failed  ${f.name}: ${f.error}\n`);
     }
-    if (written > 0) log("note    restart the session to load newly applied skills");
+    if (written > 0 || installed > 0) log("note    restart the session to load what was applied");
 
-    return next.failed.length + flagged.length + counts.skip > 0 ? ExitCode.Drift : ExitCode.Clean;
+    return next.failed.length + flagged.length + counts.skip + pkgFailed.length > 0
+      ? ExitCode.Drift
+      : ExitCode.Clean;
   });
 }
 

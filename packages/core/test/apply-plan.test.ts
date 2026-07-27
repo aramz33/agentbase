@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { computePlan, render, writes, type DestinationSkill } from "../src/apply-plan.js";
+import { computePlan, render, writes, type DestinationSkill, computePluginPlan } from "../src/apply-plan.js";
 import type { SkillRef } from "../src/types.js";
 
 const REPO_HASH = "v1:aaaa";
@@ -106,4 +106,49 @@ test("render uses the frozen plan format", () => {
     "+ install caveman  (missing)\n" + //
       "! skip    handoff  (forked — guarded)",
   );
+});
+
+// --- package reconciler ---
+
+const mkt = (name: string, fetchUrl = `https://github.com/x/${name}.git`) =>
+  ({ name, applyClass: "git-checkout", fetchUrl }) as const;
+const plug = (name: string, marketplace: string, gitCommitSha = "aaa") =>
+  ({
+    name, marketplace, gitCommitSha, applyClass: "reclone-url@sha",
+    fetchUrl: "", originClass: "sourced", scope: "user", version: "1",
+  }) as const;
+
+test("plugin plan: marketplaces before their plugins, additive, sha ignored", () => {
+  const ops = computePluginPlan({
+    marketplaces: [mkt("ponytail"), mkt("caveman")],
+    plugins: [plug("ponytail", "ponytail"), plug("caveman", "caveman", "DIFFERENT")],
+    haveMarketplaces: new Set(["caveman"]),
+    // same plugin, different sha — installs are unpinned, so this must NOT reinstall
+    havePlugins: new Set(["caveman@caveman"]),
+  });
+
+  assert.deepEqual(ops, [
+    { kind: "marketplace", arg: "https://github.com/x/ponytail.git", name: "ponytail" },
+    { kind: "plugin", arg: "ponytail@ponytail", name: "ponytail@ponytail" },
+  ]);
+});
+
+test("plugin plan: a plugin installed here but absent from the lock is left alone", () => {
+  const ops = computePluginPlan({
+    marketplaces: [mkt("caveman")],
+    plugins: [plug("caveman", "caveman")],
+    haveMarketplaces: new Set(["caveman"]),
+    havePlugins: new Set(["caveman@caveman", "local-only@somewhere"]),
+  });
+  assert.deepEqual(ops, []);
+});
+
+test("plugin plan: a marketplace with no fetchUrl is skipped, not added blind", () => {
+  const ops = computePluginPlan({
+    marketplaces: [mkt("broken", "")],
+    plugins: [],
+    haveMarketplaces: new Set(),
+    havePlugins: new Set(),
+  });
+  assert.deepEqual(ops, []);
 });

@@ -2,7 +2,7 @@
 // from store/ — the seam stays one-way. Making this pure is what makes `--dry-run` free and
 // the whole decision surface golden-testable. → wiki/apply-engine.md
 import { forkState } from "./fork-hashing.js";
-import type { SkillRef } from "./types.js";
+import type { SkillRef, MarketplaceEntry, PluginEntry } from "./types.js";
 
 export type OpKind = "install" | "relink" | "skip";
 
@@ -10,6 +10,12 @@ export interface Op {
   kind: OpKind;
   name: string;
   reason: string;
+  /**
+   * A skip `sync` can resolve by choosing a side. Set for the two byte-divergence skips only:
+   * "no bytes in repo" has nothing to choose between, and a nested git repo would be destroyed
+   * by taking theirs whichever way the user picked. A flag, not a string match on `reason`.
+   */
+  conflict?: boolean;
 }
 
 /** What this machine currently holds for one skill. `diskHash` absent = the skill isn't here. */
@@ -57,11 +63,16 @@ export function computePlan({ refs, dest, repoSkills }: PlanInput): Op[] {
 
     const state = forkState({ ref, diskHash: d.diskHash, lastAppliedHash: d.lastAppliedHash });
     if (state === "forked") {
-      ops.push({ kind: "skip", name: ref.name, reason: "forked — guarded" });
+      ops.push({ kind: "skip", name: ref.name, reason: "forked — guarded", conflict: true });
       continue;
     }
     if (state === "collision") {
-      ops.push({ kind: "skip", name: ref.name, reason: "collision — run agentbase sync" });
+      ops.push({
+        kind: "skip",
+        name: ref.name,
+        reason: "collision — run agentbase sync",
+        conflict: true,
+      });
       continue;
     }
 
@@ -79,6 +90,47 @@ export function computePlan({ refs, dest, repoSkills }: PlanInput): Op[] {
     ops.push({ kind: "relink", name: ref.name, reason: "bytes changed" });
   }
 
+  return ops;
+}
+
+// --- package reconciler (plugins + marketplaces) ---
+
+export interface PluginOp {
+  kind: "marketplace" | "plugin";
+  /** exactly what gets handed to the CLI: a fetch URL, or `name@marketplace`. */
+  arg: string;
+  /** the name to look for afterwards — a marketplace's own manifest names it, not its URL. */
+  name: string;
+}
+
+export interface PluginPlanInput {
+  marketplaces: readonly MarketplaceEntry[];
+  plugins: readonly PluginEntry[];
+  haveMarketplaces: ReadonlySet<string>;
+  /** `name@marketplace` for everything already installed here. */
+  havePlugins: ReadonlySet<string>;
+}
+
+/**
+ * Missing marketplaces first, then missing plugins — a plugin cannot install from a
+ * marketplace the machine has not registered. Additive like the file reconciler: a plugin
+ * installed here but absent from the lock is left alone.
+ *
+ * Shas are deliberately not compared. Installs are unpinned (no CLI accepts a commit), so two
+ * machines legitimately hold different shas for the same plugin, and treating that as drift
+ * would reinstall every plugin on every apply.
+ */
+export function computePluginPlan(i: PluginPlanInput): PluginOp[] {
+  const ops: PluginOp[] = [];
+  for (const m of i.marketplaces) {
+    if (!i.haveMarketplaces.has(m.name) && m.fetchUrl) {
+      ops.push({ kind: "marketplace", arg: m.fetchUrl, name: m.name });
+    }
+  }
+  for (const p of i.plugins) {
+    const id = `${p.name}@${p.marketplace}`;
+    if (!i.havePlugins.has(id)) ops.push({ kind: "plugin", arg: id, name: id });
+  }
   return ops;
 }
 

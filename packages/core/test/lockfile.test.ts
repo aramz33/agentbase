@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { build, parse, serialize, diff } from "../src/lockfile.js";
-import type { StoreState } from "../src/index.js";
+import { build, parse, serialize, diff, sameContent, mergeUnion } from "../src/lockfile.js";
+import type { StoreState, Lock } from "../src/index.js";
 
 // Real-store subset: a github marketplace, a git-url marketplace, a SHA-only-pin plugin,
 // a sourced skill, and one untracked (authored) skill.
@@ -80,4 +80,67 @@ test("diff: added/removed skills + plugin sha change", () => {
   assert.equal(d.skills.added.length, 0);
   assert.equal(d.plugins.changed.length, 1);
   assert.equal(d.plugins.changed[0]!.name, "context7");
+});
+
+// --- mtime (P1) + union (P2) ---
+
+test("modifiedAt travels into the lock but never triggers a rewrite on its own", () => {
+  const withTimes: StoreState = {
+    ...state,
+    skills: state.skills.map((s) => ({ ...s, modifiedAt: "2026-07-27T10:00:00.000Z" })),
+  };
+  const a = build(withTimes, { now: "t" });
+  assert.equal(a.skills[0]!.modifiedAt, "2026-07-27T10:00:00.000Z");
+
+  // a touched-but-unchanged skill must not produce a commit per session
+  const touched = build(
+    { ...state, skills: state.skills.map((s) => ({ ...s, modifiedAt: "2026-07-27T18:00:00.000Z" })) },
+    { now: "t" },
+  );
+  assert.ok(sameContent(a, touched));
+
+  // but a real byte change still rewrites, carrying the fresh mtime with it
+  const edited = build(withTimes, { now: "t", hashOf: () => "v1:deadbeef" });
+  assert.ok(!sameContent(a, edited));
+
+  // migration: a lock predating timestamps must NOT compare equal to one that has them, or
+  // the single push that introduces them decides nothing changed and never writes them.
+  const before = build(state, { now: "t" });
+  assert.ok(!sameContent(before, a));
+});
+
+test("mergeUnion keeps the other machine's skills and plugins, local wins on overlap", () => {
+  const mine = build(state, { now: "t" });
+  const theirs: Lock = {
+    ...mine,
+    skills: [
+      { name: "adam-vault", originClass: "authored", skillFolderHash: "v1:theirs" },
+      { name: "home-only", originClass: "authored", skillFolderHash: "v1:home" },
+      { name: "bytes-gone", originClass: "authored" },
+    ],
+    plugins: [
+      { ...mine.plugins[0]!, gitCommitSha: "OLDSHA" },
+      { ...mine.plugins[0]!, name: "home-plugin", gitCommitSha: "homesha" },
+    ],
+    marketplaces: [{ name: "home-mkt", applyClass: "git-checkout", fetchUrl: "https://x/y.git" }],
+  };
+
+  // the repo carries bytes for home-only but not for bytes-gone
+  const merged = mergeUnion(mine, theirs, new Set(["adam-vault", "caveman", "home-only"]));
+
+  assert.deepEqual(merged.skills.map((s) => s.name), ["adam-vault", "caveman", "home-only"]);
+  // local wins: adam-vault keeps MY entry, not theirs
+  assert.equal(merged.skills.find((s) => s.name === "adam-vault")!.skillFolderHash, undefined);
+  // a ref whose bytes are absent is dropped — apply could only skip it
+  assert.ok(!merged.skills.some((s) => s.name === "bytes-gone"));
+
+  // plugins union by name@marketplace, local sha wins so the lock cannot oscillate
+  assert.equal(merged.plugins.find((p) => p.name === "context7")!.gitCommitSha, "27d2b86");
+  assert.ok(merged.plugins.some((p) => p.name === "home-plugin"));
+  assert.ok(merged.marketplaces.some((m) => m.name === "home-mkt"));
+});
+
+test("mergeUnion with no previous lock is the identity", () => {
+  const mine = build(state, { now: "t" });
+  assert.deepEqual(mergeUnion(mine, undefined, new Set()), mine);
 });

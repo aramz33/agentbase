@@ -53,9 +53,11 @@ export function ensureSkeleton(repoPath: string): void {
  * matters: one real skill (`humanizer`) carries a nested repo, and copying it would make git
  * record an embedded gitlink — the skill's bytes would silently never commit.
  *
- * Wholesale, not union: `skills/` mirrors the pushing machine. Deliberate for v1 — a union
- * would leave bytes unreferenced by the wholesale-rebuilt lock, i.e. invisible to a fresh
- * machine. Revisit alongside `apply` → LOG 2026-07-27 query.
+ * Additive, not wholesale: a skill the pusher does not have is left in place. The old delete
+ * loop made the store mirror whichever machine pushed last, so a push from a second machine
+ * erased every skill only the first one had. The lock stays consistent because
+ * `lockfile.mergeUnion` re-references what survives here. Removal is `--prune`, never this
+ * path → ARCHITECTURE Constraints, LOG 2026-07-27 query.
  *
  * ponytail: re-copies every skill each push (~22MB). Git still commits nothing when content
  * is unchanged, so the cost is local I/O only. Hash-skip if that ever shows up in a profile.
@@ -63,13 +65,6 @@ export function ensureSkeleton(repoPath: string): void {
 export function writeSkillBytes(repoPath: string, skills: readonly SkillOnDisk[]): void {
   const dest = join(repoPath, SKILLS_DIR);
   mkdirSync(dest, { recursive: true });
-
-  const keep = new Set(skills.map((s) => s.name));
-  for (const entry of readdirSync(dest, { withFileTypes: true })) {
-    if (entry.isDirectory() && !keep.has(entry.name)) {
-      rmSync(join(dest, entry.name), { recursive: true, force: true });
-    }
-  }
 
   for (const skill of skills) {
     const target = join(dest, skill.name);

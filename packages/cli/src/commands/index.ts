@@ -3,6 +3,7 @@ import { ExitCode, mutex } from "@agentbase/core";
 import { init } from "./init.js";
 import { push } from "./push.js";
 import { apply } from "./apply.js";
+import { sync } from "./sync.js";
 
 /** v1 command surface → wiki/cli-ux.md. Actions land in DAG order. */
 const V1_COMMANDS: ReadonlyArray<{
@@ -11,7 +12,6 @@ const V1_COMMANDS: ReadonlyArray<{
   options?: ReadonlyArray<[flags: string, desc: string]>;
 }> = [
   { name: "status", desc: "drift (device-vs-repo) + fork axis + pending/failed" },
-  { name: "sync", desc: "interactive conflict resolution" },
   { name: "doctor", desc: "health checks (frozen list)" },
   { name: "update", desc: "advance pins deliberately" },
 ];
@@ -53,6 +53,12 @@ export function registerCommands(program: Command): void {
       .option("--dry-run", "print the plan, mutate nothing")
       .action((opts: { dryRun?: boolean }) => run(() => apply({ dryRun: opts.dryRun })));
   }
+
+  program
+    .command("sync")
+    .description("resolve what apply refused to decide — pick a side per conflicting skill")
+    .option("--newest", "take the more recently modified side everywhere, prompt for nothing")
+    .action((opts: { newest?: boolean }) => run(() => sync({ newest: opts.newest })));
 
   for (const spec of V1_COMMANDS) {
     const cmd = program.command(spec.name).description(spec.desc);

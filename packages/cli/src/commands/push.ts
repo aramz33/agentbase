@@ -43,11 +43,19 @@ export async function push(log = console.log): Promise<number> {
     //    push per session, so that is a junk commit per session).
     repo.ensureSkeleton(cfg.repoPath);
     repo.writeSkillBytes(cfg.repoPath, shared);
-    const previous = repo.readLock(cfg.repoPath);
-    const unchanged = previous !== undefined && lockfile.sameContent(lockfile.parse(previous), lock);
-    if (!unchanged) repo.writeLock(cfg.repoPath, lockfile.serialize(lock));
+
+    // The write above is additive, so the repo may hold skills this machine never had. Union
+    // the lock over them or they stay as bytes no device can see. → lockfile.mergeUnion
+    const previousRaw = repo.readLock(cfg.repoPath);
+    const previous = previousRaw !== undefined ? lockfile.parse(previousRaw) : undefined;
+    const merged = lockfile.mergeUnion(lock, previous, new Set(repo.listSkills(cfg.repoPath)));
+
+    const unchanged = previous !== undefined && lockfile.sameContent(previous, merged);
+    if (!unchanged) repo.writeLock(cfg.repoPath, lockfile.serialize(merged));
     log(`lock    ${state.skills.length} skills -> ${shared.length} committed (${excluded} per-machine)`);
-    log(`        ${lock.plugins.length} plugins · ${lock.marketplaces.length} marketplaces`);
+    const carried = merged.skills.length - shared.length;
+    if (carried > 0) log(`        ${carried} kept from other machines`);
+    log(`        ${merged.plugins.length} plugins · ${merged.marketplaces.length} marketplaces`);
 
     // 5. THE GATE — over what is about to be committed, before any commit exists
     const hits = secretScan.scan(repo.readTree(cfg.repoPath));

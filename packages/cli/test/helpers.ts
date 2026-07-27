@@ -137,3 +137,25 @@ export function remoteCommitCount(remote: string): number {
 }
 
 export const quiet = (): void => {};
+
+/**
+ * Package-runner stub. Tests must never shell out to the real `claude` CLI: the sandbox only
+ * redirects HOME for agentbase's own path resolution, so a child process would install
+ * against the developer's actual machine.
+ */
+export function pkgRecorder() {
+  const calls: string[] = [];
+  return {
+    calls,
+    runner: {
+      async ensureMarketplace(url: string): Promise<void> {
+        calls.push(`mkt ${url}`);
+      },
+      async installPlugin(id: string): Promise<void> {
+        calls.push(`plugin ${id}`);
+      },
+    },
+  };
+}
+
+export const noPackages = pkgRecorder().runner;

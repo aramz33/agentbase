@@ -12,6 +12,7 @@ import {
   symlinkSync,
   lstatSync,
   realpathSync,
+  statSync,
 } from "node:fs";
 import { join } from "node:path";
 import type { StorePaths } from "./paths.js";
@@ -41,6 +42,7 @@ export function readSkills(paths: StorePaths): SkillOnDisk[] {
       name: d.name,
       dir: join(paths.agentsSkills, d.name),
       lockEntry: lockSkills[d.name],
+      modifiedAt: skillModifiedAt(join(paths.agentsSkills, d.name)),
     }))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -76,6 +78,31 @@ export function readSkillFiles(dir: string): FileEntry[] {
 /** The fingerprint agentbase records and compares → fork-guard. */
 export function hashSkillDir(dir: string): string {
   return hashFolder(readSkillFiles(dir));
+}
+
+/**
+ * Latest mtime across a skill's non-volatile files, ISO — `sync`'s newest-wins input.
+ *
+ * The dir's own mtime will not do: it moves when entries are added or removed, not when a
+ * file's content changes. Stat-only walk rather than reusing `readSkillFiles`, which reads
+ * every byte to hash it.
+ */
+export function skillModifiedAt(dir: string): string | undefined {
+  if (!existsSync(dir)) return undefined;
+  let latest = 0;
+  const walk = (abs: string, rel: string): void => {
+    for (const d of readdirSync(abs, { withFileTypes: true })) {
+      const childRel = rel ? `${rel}/${d.name}` : d.name;
+      if (isVolatile(childRel)) continue;
+      if (d.isDirectory()) walk(join(abs, d.name), childRel);
+      else if (d.isFile()) {
+        const ms = statSync(join(abs, d.name)).mtimeMs;
+        if (ms > latest) latest = ms;
+      }
+    }
+  };
+  walk(dir, "");
+  return latest > 0 ? new Date(latest).toISOString() : undefined;
 }
 
 /** Flatten `name@marketplace` → one instance (prefer user scope). */

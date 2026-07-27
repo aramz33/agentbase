@@ -34,6 +34,11 @@ export interface SkillRef {
    * → wiki/fork-hashing.md
    */
   skillFolderHash?: string;
+  /**
+   * Latest mtime of the skill's files on the machine that pushed, ISO. `sync`'s newest-wins
+   * default reads this: git does not preserve mtime, so a clone cannot supply it.
+   */
+  modifiedAt?: string;
 }
 
 export interface Lock {
@@ -62,6 +67,8 @@ export interface SkillOnDisk {
   dir: string;
   /** absent = one of the untracked dirs (authored / no-source). */
   lockEntry?: SkillLockEntry;
+  /** latest mtime across the skill's non-volatile files, ISO. */
+  modifiedAt?: string;
 }
 
 export interface InstalledPlugin {

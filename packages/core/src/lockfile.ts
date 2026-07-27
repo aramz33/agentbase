@@ -70,6 +70,7 @@ export function build(state: StoreState, opts: BuildOptions = {}): Lock {
       // agentbase's own `v1:`-tagged hash, recomputed here at push time.
       const hash = opts.hashOf?.(s);
       if (hash) ref.skillFolderHash = hash;
+      if (s.modifiedAt) ref.modifiedAt = s.modifiedAt;
       return ref;
     })
     .sort(byName);
@@ -81,6 +82,47 @@ export function build(state: StoreState, opts: BuildOptions = {}): Lock {
     marketplaces,
     plugins,
     skills,
+  };
+}
+
+/**
+ * Union this machine's snapshot with what the repo already held.
+ *
+ * `build` is wholesale by construction — it maps only the pushing machine's state. Combined
+ * with an additive `writeSkillBytes` that alone would leave the other machine's bytes present
+ * in `skills/` but unreferenced by the lock, i.e. invisible to a fresh device. This restores
+ * the reference. → repo.writeSkillBytes
+ *
+ * **Local wins on an overlapping key.** Two machines installing the same plugin land on
+ * different `gitCommitSha` (installs are unpinned), so a "remote wins" or "newest wins" rule
+ * would make the shas oscillate and defeat `sameContent`, committing junk every session.
+ *
+ * A `previous` skill whose bytes are no longer in the repo is dropped: a ref without bytes is
+ * an entry `apply` can only skip.
+ */
+export function mergeUnion(
+  local: Lock,
+  previous: Lock | undefined,
+  repoSkills: ReadonlySet<string>,
+): Lock {
+  if (!previous) return local;
+
+  const keep = <T>(mine: T[], theirs: T[], key: (t: T) => string, extra: (t: T) => boolean) => {
+    const seen = new Set(mine.map(key));
+    return [...mine, ...theirs.filter((t) => !seen.has(key(t)) && extra(t))];
+  };
+
+  return {
+    ...local,
+    marketplaces: keep(local.marketplaces, previous.marketplaces, (m) => m.name, () => true).sort(
+      byName,
+    ),
+    plugins: keep(local.plugins, previous.plugins, pluginKey, () => true).sort((a, b) =>
+      pluginKey(a).localeCompare(pluginKey(b)),
+    ),
+    skills: keep(local.skills, previous.skills, (s) => s.name, (s) => repoSkills.has(s.name)).sort(
+      byName,
+    ),
   };
 }
 
@@ -117,9 +159,23 @@ function sortKeys(v: unknown): unknown {
  * Without this, push commits a new lock every time it runs even when nothing changed —
  * and on the hook path (a push per SessionEnd) the history becomes mostly no-op commits.
  * Identical content means the snapshot did not change, so its timestamp should not either.
+ *
+ * `modifiedAt`'s VALUE is stripped for the same reason: a `touch`, a re-checkout, or a tool
+ * rewriting a file with identical bytes all move mtime without changing the snapshot. The hash
+ * is what says the bytes moved — when it does, the lock rewrites and carries the fresh mtime.
+ *
+ * Its PRESENCE is not stripped. A lock written before timestamps existed carries none, and
+ * blanking both sides would make it compare equal to a lock that has them — so the one push
+ * that introduces them would decide nothing changed and never write them. Absent and
+ * present-but-blank must stay distinguishable.
  */
 export function sameContent(a: Lock, b: Lock): boolean {
-  const strip = (l: Lock): string => serialize({ ...l, generatedAt: "" });
+  const strip = (l: Lock): string =>
+    serialize({
+      ...l,
+      generatedAt: "",
+      skills: l.skills.map((s) => (s.modifiedAt === undefined ? s : { ...s, modifiedAt: "" })),
+    });
   return strip(a) === strip(b);
 }
 

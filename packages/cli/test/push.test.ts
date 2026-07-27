@@ -139,7 +139,10 @@ test("push before init exits 4 rather than guessing a repo", async () => {
   }
 });
 
-test("a skill removed from the machine is removed from the repo (wholesale)", async () => {
+// The union guarantee, from the other machine's point of view. Before this, a push from a
+// second device mirrored ITS store over the repo and deleted every skill only the first one
+// had. Removal is `--prune`, deliberately never this path. → repo.writeSkillBytes
+test("a skill this machine lacks survives someone else's push, bytes and lock ref both", async () => {
   const sb = sandbox();
   try {
     seedStore(sb.home);
@@ -147,11 +150,17 @@ test("a skill removed from the machine is removed from the repo (wholesale)", as
     await push(quiet);
     assert.ok(remoteFiles(sb.remote).includes("skills/caveman/SKILL.md"));
 
+    // stand in for "the other machine does not have caveman"
     const { rmSync } = await import("node:fs");
     rmSync(join(sb.home, ".agents", "skills", "caveman"), { recursive: true, force: true });
     assert.equal(await push(quiet), 0);
 
-    assert.equal(remoteFiles(sb.remote).some((f) => f.startsWith("skills/caveman/")), false);
+    assert.ok(remoteFiles(sb.remote).includes("skills/caveman/SKILL.md"));
+    const lock = JSON.parse(readFileSync(join(sb.home, ".agentbase", "env", "agentbase.lock.json"), "utf8"));
+    assert.ok(
+      lock.skills.some((s: { name: string }) => s.name === "caveman"),
+      "bytes without a lock ref are invisible to a fresh machine",
+    );
   } finally {
     sb.cleanup();
   }

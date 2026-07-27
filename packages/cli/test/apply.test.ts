@@ -6,7 +6,7 @@ import { git, ExitCode } from "@agentbase/core";
 import { init } from "../src/commands/init.js";
 import { push } from "../src/commands/push.js";
 import { apply } from "../src/commands/apply.js";
-import { sandbox, seedStore, secondHome, quiet } from "./helpers.js";
+import { sandbox, seedStore, secondHome, quiet , noPackages, pkgRecorder } from "./helpers.js";
 
 /** Collects the command's stdout lines so a plan can be asserted on. */
 function recorder(): { lines: string[]; log: (s: string) => void } {
@@ -30,7 +30,7 @@ test("a fresh machine reconstructs the store from the repo", async () => {
     const b = await pushedFromA(sb);
     const skills = join(b, ".agents", "skills");
 
-    assert.equal(await apply({}, quiet), ExitCode.Clean);
+    assert.equal(await apply({}, quiet, noPackages), ExitCode.Clean);
 
     for (const name of ["caveman", "humanizer", "research-lookup"]) {
       assert.ok(existsSync(join(skills, name, "SKILL.md")), `${name} missing`);
@@ -52,7 +52,7 @@ test("the executable bit survives the round trip", async () => {
   const sb = sandbox();
   try {
     const b = await pushedFromA(sb);
-    await apply({}, quiet);
+    await apply({}, quiet, noPackages);
     const script = join(b, ".agents", "skills", "research-lookup", "scripts", "lookup.py");
     assert.equal(statSync(script).mode & 0o777, 0o755);
   } finally {
@@ -66,11 +66,11 @@ test("applying twice is a no-op — the baseline was recorded", async () => {
   const sb = sandbox();
   try {
     const b = await pushedFromA(sb);
-    await apply({}, quiet);
+    await apply({}, quiet, noPackages);
     assert.ok(existsSync(join(b, ".agentbase", "result-manifest.json")));
 
     const r = recorder();
-    assert.equal(await apply({}, r.log), ExitCode.Clean);
+    assert.equal(await apply({}, r.log, noPackages), ExitCode.Clean);
     assert.ok(r.lines.some((l) => l.includes("nothing to do")), r.lines.join("\n"));
   } finally {
     sb.cleanup();
@@ -83,7 +83,7 @@ test("--dry-run reports the plan, writes nothing, and exits 1 when non-empty", a
     const b = await pushedFromA(sb);
     const r = recorder();
 
-    assert.equal(await apply({ dryRun: true }, r.log), ExitCode.Drift);
+    assert.equal(await apply({ dryRun: true }, r.log, noPackages), ExitCode.Drift);
     assert.ok(r.lines.some((l) => l.includes("+ install") && l.includes("caveman")));
     assert.equal(existsSync(join(b, ".agents", "skills", "caveman")), false);
     assert.equal(existsSync(join(b, ".agentbase", "result-manifest.json")), false);
@@ -101,7 +101,7 @@ test("divergent bytes with no baseline are skipped, never clobbered", async () =
     writeFileSync(join(mine, "SKILL.md"), "# my own caveman\n");
 
     const r = recorder();
-    assert.equal(await apply({}, r.log), ExitCode.Drift);
+    assert.equal(await apply({}, r.log, noPackages), ExitCode.Drift);
     assert.equal(readFileSync(join(mine, "SKILL.md"), "utf8"), "# my own caveman\n");
     assert.ok(r.lines.some((l) => l.includes("skip") && l.includes("caveman")), r.lines.join("\n"));
   } finally {
@@ -124,7 +124,7 @@ test("a diverged remote halts the apply instead of writing a stale lock", async 
     await push(quiet);
 
     process.env.HOME = b;
-    assert.equal(await apply({}, quiet), ExitCode.Conflict);
+    assert.equal(await apply({}, quiet, noPackages), ExitCode.Conflict);
     assert.equal(existsSync(join(b, ".agents", "skills", "caveman")), false);
   } finally {
     sb.cleanup();
@@ -134,7 +134,30 @@ test("a diverged remote halts the apply instead of writing a stale lock", async 
 test("apply before init exits 4 rather than guessing a repo", async () => {
   const sb = sandbox();
   try {
-    assert.equal(await apply({}, quiet), ExitCode.Error);
+    assert.equal(await apply({}, quiet, noPackages), ExitCode.Error);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("a fresh device replays marketplaces before plugins, and never on a dry run", async () => {
+  const sb = sandbox();
+  try {
+    await pushedFromA(sb);
+
+    const dry = pkgRecorder();
+    await apply({ dryRun: true }, quiet, dry.runner);
+    assert.deepEqual(dry.calls, [], "a dry run must not install anything");
+
+    const r = pkgRecorder();
+    await apply({}, quiet, r.runner);
+    // marketplace first — a plugin cannot install from one the machine has not registered
+    assert.deepEqual(r.calls, [
+      "mkt https://example.invalid/official.git",
+      "plugin context7@official",
+    ]);
+    // idempotency is the real CLI's doing (it writes installed_plugins.json, a stub cannot),
+    // so it is proved against the pure planner instead → apply-plan.test.ts
   } finally {
     sb.cleanup();
   }
