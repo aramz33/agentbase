@@ -1,6 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  rmSync,
+  realpathSync,
+  symlinkSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveStorePaths } from "../src/store/paths.js";
@@ -11,6 +19,7 @@ import {
   readSkillFiles,
   hashSkillDir,
   classifySkillDir,
+  ensureSymlink,
 } from "../src/store/claude.js";
 import { hashFolder } from "../src/fork-hashing.js";
 
@@ -146,6 +155,84 @@ test("stageAndSwapSkill writes bytes + resolvable symlink, idempotent", () => {
     stageAndSwapSkill("newskill", src, paths);
     assert.equal(readFileSync(destFile, "utf8"), "# newskill\n");
     assert.equal(realpathSync(link), realpathSync(join(paths.agentsSkills, "newskill")));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a symlink pointing outside both stores is never repointed", () => {
+  // `candidature` on the real store links into an Obsidian vault. Repointing it would take a
+  // skill away from its owner, and that is not apply's call. → LOG 2026-07-27
+  const home = seedHome();
+  try {
+    const paths = resolveStorePaths({ HOME: home });
+    const foreign = join(home, "vault", "candidature");
+    mkdirSync(foreign, { recursive: true });
+    writeFileSync(join(foreign, "SKILL.md"), "# from the vault\n");
+    mkdirSync(paths.claudeSkills, { recursive: true });
+    symlinkSync(foreign, join(paths.claudeSkills, "candidature"));
+
+    mkdirSync(join(paths.agentsSkills, "candidature"), { recursive: true });
+    writeFileSync(join(paths.agentsSkills, "candidature", "SKILL.md"), "# from the store\n");
+
+    assert.equal(ensureSymlink("candidature", paths), "skipped-foreign");
+    assert.equal(
+      readFileSync(join(paths.claudeSkills, "candidature", "SKILL.md"), "utf8"),
+      "# from the vault\n",
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a real dir whose content differs is skipped, not deleted", () => {
+  // `humanizer` / `teacher-off` / `teacher-on` are real dirs in ~/.claude/skills whose bytes
+  // differ from their store twin. The unguarded version rm -rf'd them.
+  const home = seedHome();
+  try {
+    const paths = resolveStorePaths({ HOME: home });
+    mkdirSync(join(paths.claudeSkills, "humanizer"), { recursive: true });
+    writeFileSync(join(paths.claudeSkills, "humanizer", "SKILL.md"), "# the claude copy\n");
+    mkdirSync(join(paths.agentsSkills, "humanizer"), { recursive: true });
+    writeFileSync(join(paths.agentsSkills, "humanizer", "SKILL.md"), "# the store copy\n");
+
+    assert.equal(ensureSymlink("humanizer", paths), "skipped-divergent");
+    assert.equal(
+      readFileSync(join(paths.claudeSkills, "humanizer", "SKILL.md"), "utf8"),
+      "# the claude copy\n",
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a real dir identical to its twin is relinked — pure cleanup", () => {
+  const home = seedHome();
+  try {
+    const paths = resolveStorePaths({ HOME: home });
+    for (const root of [paths.claudeSkills, paths.agentsSkills]) {
+      mkdirSync(join(root, "context7-mcp"), { recursive: true });
+      writeFileSync(join(root, "context7-mcp", "SKILL.md"), "# same\n");
+    }
+    assert.equal(ensureSymlink("context7-mcp", paths), "linked");
+    assert.equal(
+      realpathSync(join(paths.claudeSkills, "context7-mcp")),
+      realpathSync(join(paths.agentsSkills, "context7-mcp")),
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("an already-correct link is reported, not rewritten", () => {
+  const home = seedHome();
+  try {
+    const paths = resolveStorePaths({ HOME: home });
+    const src = join(home, "src-x");
+    mkdirSync(src, { recursive: true });
+    writeFileSync(join(src, "SKILL.md"), "# x\n");
+    assert.equal(stageAndSwapSkill("x", src, paths), "linked");
+    assert.equal(ensureSymlink("x", paths), "already");
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

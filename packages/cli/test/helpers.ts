@@ -2,7 +2,7 @@
 import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 
 export interface Sandbox {
   home: string;
@@ -103,6 +103,17 @@ export function seedStore(home: string): void {
       },
     }),
   );
+}
+
+/**
+ * A second device against the same remote. Lives beside the first home under the sandbox
+ * root, so the original `cleanup()` still removes it.
+ */
+export function secondHome(sb: Sandbox): string {
+  const home = join(dirname(sb.home), "home-b");
+  mkdirSync(home, { recursive: true });
+  process.env.HOME = home;
+  return home;
 }
 
 /** Files tracked in the remote's committed tree. */

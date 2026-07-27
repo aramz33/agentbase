@@ -66,14 +66,16 @@ export interface ClassifyInput {
   lastAppliedHash?: string;
 }
 
-/**
- * The guard's whole job: decide whether apply may overwrite these bytes.
- * `pristine` is the only state apply writes to; every other state skips and flags.
- */
-export function classify({ ref, diskHash, lastAppliedHash }: ClassifyInput): SkillState {
-  if (ref.originClass === "no-source") return "no-source";
-  if (ref.originClass === "authored") return "authored";
+/** The fork axis alone: may apply overwrite these bytes? Never short-circuits on origin. */
+export type ForkState = "pristine" | "forked" | "collision";
 
+/**
+ * The three-hash test. This is what the file reconciler asks, and it asks it about EVERY
+ * bytes-backed skill — `authored` ones included. `wiki/fork-hashing.md` scopes v1's guard as
+ * "the 38 authored/forked incl. adam-vault, handoff", so an origin-based short-circuit here
+ * would strip the guard from exactly the skills it was named for.
+ */
+export function forkState({ ref, diskHash, lastAppliedHash }: ClassifyInput): ForkState {
   // Baseline present: disk drifting from what WE wrote is a hand-edit.
   if (lastAppliedHash !== undefined) {
     return diskHash === lastAppliedHash ? "pristine" : "forked";
@@ -83,4 +85,15 @@ export function classify({ ref, diskHash, lastAppliedHash }: ClassifyInput): Ski
   // baseline); differing means we cannot tell a hand-edit from a stale install → never guess,
   // never overwrite. A missing repo hash lands here too and stays fail-closed.
   return diskHash === ref.skillFolderHash ? "pristine" : "collision";
+}
+
+/**
+ * Fork axis + how the skill is delivered. `authored`/`no-source` mean "bytes layer, excluded
+ * from PLUGIN replay" (→ wiki/fork-hashing.md states table) — not "apply skips it". The file
+ * reconciler wants `forkState`; the package reconciler (v2) wants this.
+ */
+export function classify(input: ClassifyInput): SkillState {
+  if (input.ref.originClass === "no-source") return "no-source";
+  if (input.ref.originClass === "authored") return "authored";
+  return forkState(input);
 }

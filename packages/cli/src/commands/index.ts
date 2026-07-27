@@ -2,6 +2,7 @@ import type { Command } from "commander";
 import { ExitCode, mutex } from "@agentbase/core";
 import { init } from "./init.js";
 import { push } from "./push.js";
+import { apply } from "./apply.js";
 
 /** v1 command surface → wiki/cli-ux.md. Actions land in DAG order. */
 const V1_COMMANDS: ReadonlyArray<{
@@ -9,16 +10,6 @@ const V1_COMMANDS: ReadonlyArray<{
   desc: string;
   options?: ReadonlyArray<[flags: string, desc: string]>;
 }> = [
-  { name: "pull", desc: "reconstruct env (additive)" },
-  {
-    name: "apply",
-    desc: "reconstruct env (additive on the auto path)",
-    options: [
-      ["--dry-run", "print the plan, mutate nothing"],
-      ["--prune", "the only destructive path: snapshot + tombstone + confirm"],
-      ["--rev <rev>", "re-apply a prior lock revision (declarative, not undo)"],
-    ],
-  },
   { name: "status", desc: "drift (device-vs-repo) + fork axis + pending/failed" },
   { name: "sync", desc: "interactive conflict resolution" },
   { name: "doctor", desc: "health checks (frozen list)" },
@@ -52,6 +43,16 @@ export function registerCommands(program: Command): void {
     .command("push")
     .description("build lock + skill bytes, secret gate, commit + push")
     .action(() => run(() => push()));
+
+  // `pull` is the same verb — wiki/cli-ux.md lists them as one row, so it aliases rather
+  // than growing a second implementation. `--prune` / `--rev` stay unbuilt on purpose.
+  for (const name of ["apply", "pull"]) {
+    program
+      .command(name)
+      .description("reconstruct env from the lock (additive; never removes)")
+      .option("--dry-run", "print the plan, mutate nothing")
+      .action((opts: { dryRun?: boolean }) => run(() => apply({ dryRun: opts.dryRun })));
+  }
 
   for (const spec of V1_COMMANDS) {
     const cmd = program.command(spec.name).description(spec.desc);

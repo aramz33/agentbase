@@ -17,6 +17,8 @@ export interface StorePaths {
   /** the cloned env repo (source, in the chezmoi sense). */
   envRepo: string;
   mutexPath: string;
+  /** what apply last wrote HERE — the fork baseline. Per-device, never synced. */
+  resultManifest: string;
 }
 
 export function resolveStorePaths(env: NodeJS.ProcessEnv = process.env): StorePaths {
@@ -38,5 +40,6 @@ export function resolveStorePaths(env: NodeJS.ProcessEnv = process.env): StorePa
     agentbaseConfig: join(agentbase, "config.json"),
     envRepo: join(agentbase, "env"),
     mutexPath: join(agentbase, "lock"),
+    resultManifest: join(agentbase, "result-manifest.json"),
   };
 }

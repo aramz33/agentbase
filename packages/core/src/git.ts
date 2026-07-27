@@ -115,6 +115,16 @@ export async function pullRebase(dir: string): Promise<GitResult> {
   return git(dir, "pull", "--rebase", "origin", await currentBranch(dir));
 }
 
+/**
+ * The apply-side pull. `--ff-only` is the halt condition, not a preference: a diverged remote
+ * means two machines wrote, and resolving that is interactive work (`agentbase sync`), never
+ * something the SessionStart hook decides on its own. Non-zero here → halt, write nothing.
+ * → wiki/sync-and-concurrency.md
+ */
+export async function pullFfOnly(dir: string): Promise<GitResult> {
+  return git(dir, "pull", "--ff-only", "origin", await currentBranch(dir));
+}
+
 export async function push(dir: string): Promise<GitResult> {
   return git(dir, "push", "origin", await currentBranch(dir));
 }

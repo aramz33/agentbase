@@ -11,7 +11,7 @@ import {
   cpSync,
   symlinkSync,
   lstatSync,
-  readlinkSync,
+  realpathSync,
 } from "node:fs";
 import { join } from "node:path";
 import type { StorePaths } from "./paths.js";
@@ -149,7 +149,7 @@ export function readMcpServerNames(paths: StorePaths): string[] {
  * create / empty dest). True atomic dir-exchange (renameat2 RENAME_EXCHANGE) isn't exposed by
  * node — upgrade there if a live reader ever observes half-state.
  */
-export function stageAndSwapSkill(name: string, srcDir: string, paths: StorePaths): void {
+export function stageAndSwapSkill(name: string, srcDir: string, paths: StorePaths): LinkResult {
   const dest = join(paths.agentsSkills, name);
   const staging = join(paths.agentsSkills, ".staging");
   mkdirSync(staging, { recursive: true });
@@ -158,20 +158,67 @@ export function stageAndSwapSkill(name: string, srcDir: string, paths: StorePath
   cpSync(srcDir, staged, { recursive: true });
   rmSync(dest, { recursive: true, force: true });
   renameSync(staged, dest);
-  ensureSymlink(name, paths);
+  return ensureSymlink(name, paths);
 }
 
-/** Idempotently point ~/.claude/skills/<name> at ~/.agents/skills/<name>. */
-export function ensureSymlink(name: string, paths: StorePaths): void {
+export type LinkResult =
+  | "linked"
+  | "already"
+  /** points somewhere that is neither store — someone else owns it. */
+  | "skipped-foreign"
+  /** a real directory whose content differs from the store copy. */
+  | "skipped-divergent";
+
+function resolve(path: string): string | undefined {
+  try {
+    return realpathSync(path);
+  } catch {
+    return undefined; // absent, or a dangling symlink
+  }
+}
+
+/**
+ * Point ~/.claude/skills/<name> at ~/.agents/skills/<name> — but never at the cost of
+ * something we do not own.
+ *
+ * The unguarded version removed anything that was not already the exact link, which on the
+ * real store means: 3 real directories whose content DIFFERS from their store twin
+ * (`humanizer`, `teacher-off`, `teacher-on`) deleted, and `candidature` — a symlink into an
+ * Obsidian vault — silently repointed. Neither is apply's call to make; a divergent copy is a
+ * messy config, and cleanup belongs to `doctor`, deliberately. → LOG 2026-07-27
+ *
+ * Compared by realpath, not by readlink string: a relative link, or /tmp vs /private/tmp,
+ * resolves to the same inode while comparing unequal, and would be replaced for nothing.
+ */
+export function ensureSymlink(name: string, paths: StorePaths): LinkResult {
   const link = join(paths.claudeSkills, name);
   const target = join(paths.agentsSkills, name);
   mkdirSync(paths.claudeSkills, { recursive: true });
+
+  let st;
   try {
-    const st = lstatSync(link);
-    if (st.isSymbolicLink() && readlinkSync(link) === target) return;
-    rmSync(link, { recursive: true, force: true });
+    st = lstatSync(link);
   } catch {
-    // not present
+    symlinkSync(target, link);
+    return "linked";
   }
+
+  const realTarget = resolve(target);
+
+  if (st.isSymbolicLink()) {
+    const dest = resolve(link);
+    if (dest !== undefined && realTarget !== undefined && dest === realTarget) return "already";
+    // Ours to fix only if it already points inside a store we manage.
+    const stores = [resolve(paths.agentsSkills), resolve(paths.claudeSkills)].filter(
+      (s): s is string => s !== undefined,
+    );
+    const ours = dest !== undefined && stores.some((root) => dest.startsWith(root + "/"));
+    if (!ours) return "skipped-foreign";
+  } else if (hashSkillDir(link) !== hashSkillDir(target)) {
+    return "skipped-divergent";
+  }
+
+  rmSync(link, { recursive: true, force: true });
   symlinkSync(target, link);
+  return "linked";
 }

@@ -84,6 +84,21 @@ export function writeSkillBytes(repoPath: string, skills: readonly SkillOnDisk[]
   }
 }
 
+/** Where a skill's bytes live in the repo. The `apply` direction's only path builder. */
+export function skillDir(repoPath: string, name: string): string {
+  return join(repoPath, SKILLS_DIR, name);
+}
+
+/** Skill names the repo actually carries bytes for. `.gitkeep` is a file, so dirs-only suffices. */
+export function listSkills(repoPath: string): string[] {
+  const dest = join(repoPath, SKILLS_DIR);
+  if (!existsSync(dest)) return [];
+  return readdirSync(dest, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && !d.name.startsWith("."))
+    .map((d) => d.name)
+    .sort();
+}
+
 export function writeLock(repoPath: string, serialized: string): void {
   writeFileSync(join(repoPath, LOCK_FILE), serialized);
 }

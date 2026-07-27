@@ -1,0 +1,137 @@
+// `apply` — reconstruct this machine from the env repo. The return half of `push`.
+// Order is pull -> plan -> execute -> record (ARCHITECTURE §3). Additive: it installs and
+// updates, it never removes. Removal is `--prune`, which is not on this path.
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import {
+  ExitCode,
+  resolveStorePaths,
+  store,
+  lockfile,
+  applyPlan,
+  git,
+  repo,
+  config,
+  manifest,
+  mutex,
+  type Op,
+  type DestinationSkill,
+  type ResultManifest,
+} from "@agentbase/core";
+
+export interface ApplyOptions {
+  dryRun?: boolean;
+}
+
+export async function apply(opts: ApplyOptions = {}, log = console.log): Promise<number> {
+  const paths = resolveStorePaths();
+  const cfg = config.read(paths);
+  if (!cfg) {
+    process.stderr.write("not initialised on this machine — run: agentbase init --repo <url>\n");
+    return ExitCode.Error;
+  }
+
+  return mutex.withLock(paths.mutexPath, async () => {
+    // 1. ff-only: a diverged remote means two machines wrote, and that is interactive work.
+    //    Halt before touching anything — a partial apply from a stale lock is worse than none.
+    const pulled = await git.pullFfOnly(cfg.repoPath);
+    if (pulled.code !== 0) {
+      process.stderr.write(
+        `remote could not be fast-forwarded — nothing was applied:\n${pulled.stderr.trim()}\n\n` +
+          `resolve interactively: agentbase sync\n`,
+      );
+      return ExitCode.Conflict;
+    }
+    log(`pull    origin ${await git.head(cfg.repoPath)}`);
+
+    const raw = repo.readLock(cfg.repoPath);
+    if (!raw) {
+      process.stderr.write("the env repo holds no lock yet — run `agentbase push` on a machine first\n");
+      return ExitCode.Error;
+    }
+    const lock = lockfile.parse(raw);
+
+    // 2. read the destination once, then plan purely
+    const baselines = manifest.baselines(paths);
+    const dest = new Map<string, DestinationSkill>();
+    for (const ref of lock.skills) {
+      const dir = join(paths.agentsSkills, ref.name);
+      if (!existsSync(dir)) continue; // absent → the planner installs
+      dest.set(ref.name, {
+        diskHash: store.hashSkillDir(dir),
+        lastAppliedHash: baselines[ref.name],
+        hasNestedGit: existsSync(join(dir, ".git")),
+      });
+    }
+    const ops = applyPlan.computePlan({
+      refs: lock.skills,
+      dest,
+      repoSkills: new Set(repo.listSkills(cfg.repoPath)),
+    });
+
+    const counts = tally(ops);
+    log(`plan    ${counts.line}`);
+
+    if (opts.dryRun) {
+      if (ops.length > 0) log(applyPlan.render(ops));
+      return ops.length > 0 ? ExitCode.Drift : ExitCode.Clean;
+    }
+
+    // 3. execute the writes
+    const next: ResultManifest = {
+      schemaVersion: 1,
+      appliedAt: new Date().toISOString(),
+      lastApplied: { ...baselines },
+      failed: [],
+    };
+    const flagged: string[] = [];
+    let written = 0;
+
+    const hashOf = new Map(lock.skills.map((s) => [s.name, s.skillFolderHash]));
+    const acted = new Set(ops.map((o) => o.name));
+
+    for (const op of applyPlan.writes(ops)) {
+      try {
+        const link = store.stageAndSwapSkill(op.name, repo.skillDir(cfg.repoPath, op.name), paths);
+        written++;
+        const hash = hashOf.get(op.name);
+        if (hash) next.lastApplied[op.name] = hash;
+        if (link.startsWith("skipped-")) flagged.push(`! link    ${op.name}  (${link.slice(8)})`);
+      } catch (e) {
+        next.failed.push({ name: op.name, error: (e as Error).message });
+      }
+    }
+
+    // 4. adopt a baseline for what the plan verified pristine, not only for what we wrote.
+    //    On the machine that pushed, apply is a 0-op by construction — without this it would
+    //    never hold a baseline, and every later edit would read `collision` instead of
+    //    `forked`. Skipped skills are deliberately left alone: recording a fork as the
+    //    baseline would bless it. → LOG 2026-07-27
+    for (const ref of lock.skills) {
+      if (acted.has(ref.name)) continue;
+      if (ref.skillFolderHash) next.lastApplied[ref.name] = ref.skillFolderHash;
+    }
+    manifest.write(paths, next);
+
+    log(`apply   ${written} written · ${next.failed.length} failed`);
+    for (const line of [...flagged, ...ops.filter((o) => o.kind === "skip").map(renderSkip)]) {
+      log(line);
+    }
+    if (next.failed.length > 0) {
+      for (const f of next.failed) process.stderr.write(`failed  ${f.name}: ${f.error}\n`);
+    }
+    if (written > 0) log("note    restart the session to load newly applied skills");
+
+    return next.failed.length + flagged.length + counts.skip > 0 ? ExitCode.Drift : ExitCode.Clean;
+  });
+}
+
+const renderSkip = (o: Op): string => `! skip    ${o.name}  (${o.reason})`;
+
+function tally(ops: readonly Op[]): { line: string; skip: number } {
+  const n = { install: 0, relink: 0, skip: 0 };
+  for (const o of ops) n[o.kind]++;
+  const line =
+    ops.length === 0 ? "nothing to do" : `${n.install} install · ${n.relink} relink · ${n.skip} skip`;
+  return { line, skip: n.skip };
+}
