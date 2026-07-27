@@ -1,7 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { execFileSync } from "node:child_process";
+import { ExitCode } from "@agentbase/core";
 import { init } from "../src/commands/init.js";
 import { sandbox, remoteFiles, quiet } from "./helpers.js";
 
@@ -64,6 +66,31 @@ test("init refuses to repoint an initialised machine at a different repo", async
     // the original binding is untouched
     const cfg = JSON.parse(readFileSync(join(sb.home, ".agentbase", "config.json"), "utf8"));
     assert.equal(cfg.repoUrl, sb.remote);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("a stale clone is refused, not silently reused", async () => {
+  // The old guard told you to delete config.json. Doing exactly that used to leave the clone
+  // pointing at the previous repo, so init reported the new URL and every push went to the
+  // old one. Deleting config.json must not be enough.
+  const sb = sandbox();
+  try {
+    await init({ repo: sb.remote }, quiet);
+    rmSync(join(sb.home, ".agentbase", "config.json"));
+
+    const other = join(dirname(sb.home), "other.git");
+    execFileSync("git", ["init", "--bare", "-q", "-b", "main", other]);
+
+    assert.equal(await init({ repo: other }, quiet), ExitCode.Error);
+
+    // the clone still points where it always did — nothing was sent to `other`
+    const origin = execFileSync("git", ["-C", join(sb.home, ".agentbase", "env"), "remote", "get-url", "origin"], {
+      encoding: "utf8",
+    }).trim();
+    assert.equal(origin, sb.remote);
+    assert.equal(existsSync(join(other, "refs", "heads", "main")), false);
   } finally {
     sb.cleanup();
   }

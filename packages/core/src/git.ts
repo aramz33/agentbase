@@ -47,8 +47,14 @@ export async function initRepo(dir: string, url: string): Promise<void> {
   await git(dir, "remote", "add", "origin", url);
 }
 
-export async function hasRemote(dir: string): Promise<boolean> {
-  return (await git(dir, "remote", "get-url", "origin")).code === 0;
+/**
+ * origin's URL, or undefined when there is no origin. Callers compare it — "has a remote" is
+ * not the question worth asking: a clone left over from a previous repo has one, and using it
+ * silently sends the next push to the old repo.
+ */
+export async function remoteUrl(dir: string): Promise<string | undefined> {
+  const r = await git(dir, "remote", "get-url", "origin");
+  return r.code === 0 ? r.stdout.trim() : undefined;
 }
 
 /** True when the repo has no commits yet (fresh `git init`, or an empty remote clone). */

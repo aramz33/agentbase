@@ -43,7 +43,7 @@ export async function init(opts: InitOptions, log = console.log): Promise<number
       process.stderr.write(
         `already initialised against ${existing.repoUrl}\n` +
           `refusing to repoint to ${opts.repo}\n` +
-          `remove ${paths.agentbaseConfig} first if that is really what you want\n`,
+          `remove ${paths.agentbaseHome} first if that is really what you want\n`,
       );
       return ExitCode.Error;
     }
@@ -71,9 +71,22 @@ export async function init(opts: InitOptions, log = console.log): Promise<number
         rmSync(paths.envRepo, { recursive: true, force: true });
         await git.initRepo(paths.envRepo, url);
       }
-    } else if (!(await git.hasRemote(paths.envRepo))) {
-      process.stderr.write(`${paths.envRepo} exists but has no origin remote\n`);
-      return ExitCode.Error;
+    } else {
+      // The clone must point where the config says. Checking only that SOME origin exists
+      // lets a leftover clone survive a repoint: init would report the new URL while every
+      // later push went to the old repo, silently.
+      //
+      // ponytail: string compare. Equivalent spellings of one repo (ssh vs https, trailing
+      // .git) read as different and refuse — recoverable, and the safe direction to be wrong.
+      const origin = await git.remoteUrl(paths.envRepo);
+      if (origin !== url) {
+        process.stderr.write(
+          `${paths.envRepo} points at ${origin ?? "no origin"}, not ${url}\n` +
+            `pushing from a stale clone would send your config to the wrong repo.\n` +
+            `remove ${paths.agentbaseHome} and run init again\n`,
+        );
+        return ExitCode.Error;
+      }
     }
     log(`repo    ${paths.envRepo} -> ${url}`);
 
