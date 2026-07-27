@@ -9,6 +9,7 @@
   },
   "scripts": {
     "build": "npm run build -w @agentbase/core && npm run build -w @agentbase/cli",
+    "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run build && npm run test --workspaces --if-present",
     "test:coverage": "npm run test:coverage --workspaces --if-present",
     "agentbase": "node packages/cli/dist/index.js"
