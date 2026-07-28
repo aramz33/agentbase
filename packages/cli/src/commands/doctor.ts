@@ -110,7 +110,11 @@ function symlinks(paths: ReturnType<typeof resolveStorePaths>): Check {
     found.push([state, name]);
   }
 
-  const note = covered > 0 ? ` (${covered} more covered by an installed plugin)` : "";
+  // "likely", not "covered": directory presence is the whole probe. `verification-loop` ships
+  // inside `everything-claude-code` with no frontmatter in its SKILL.md, so Claude Code never
+  // registers it — the real machine's 8 are 7. Parsing frontmatter to tell them apart is the
+  // installer's contract, not doctor's. → store.readPluginSkillNames
+  const note = covered > 0 ? ` (${covered} more likely covered by an installed plugin)` : "";
   if (found.length === 0) {
     return { name: "symlinks", verdict: "ok", detail: `every store skill is linked${note}`, items: [] };
   }

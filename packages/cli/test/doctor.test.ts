@@ -125,6 +125,11 @@ test("a dangling link is reported as dangling, not as someone else's", async () 
 test("an unlinked store skill is a finding — unless a plugin already surfaces the name", async () => {
   // The Step-0 classification. 8 of the real store's 32 unlinked dirs share a name with a
   // skill of an installed plugin, and Claude Code already offers those as `<plugin>:<name>`.
+  //
+  // Hedged, because a directory is all the probe has: `verification-loop` ships inside
+  // `everything-claude-code` with a frontmatter-less SKILL.md and is never registered, so on
+  // the real machine the honest count is 7 of 8. Parsing frontmatter is the installer's
+  // contract, not ours. → store.readPluginSkillNames
   const sb = sandbox();
   try {
     seedStore(sb.home);
@@ -151,7 +156,7 @@ test("an unlinked store skill is a finding — unless a plugin already surfaces 
     assert.equal(doctor({}, r.log), ExitCode.Drift);
     const line = check(r.lines, "symlinks");
     assert.match(line, /1 not linked/);
-    assert.match(line, /1 more covered by an installed plugin/);
+    assert.match(line, /1 more likely covered by an installed plugin/);
     assert.ok(r.lines.some((l) => l.includes("research-lookup")), r.text);
     assert.equal(r.lines.some((l) => l.startsWith("    humanizer")), false, r.text);
   } finally {
