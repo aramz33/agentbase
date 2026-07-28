@@ -60,10 +60,16 @@ export async function push(log = console.log): Promise<number> {
     // 5. THE GATE — over what is about to be committed, before any commit exists
     const hits = secretScan.scan(repo.readTree(cfg.repoPath));
     if (hits.length > 0) {
+      // Steps 4-5 already landed in the clone, and the gate re-scans the WHOLE tree every run.
+      // Store-sourced bytes are re-copied next run so undoing them buys nothing — but anything
+      // NOT from the store (a stale file, a secret planted straight into the clone) has no
+      // other way out, and left there it blocks every later push and sync forever.
+      const reverted = await git.revertToHead(cfg.repoPath);
       process.stderr.write(
         `BLOCKED — ${hits.length} possible secret(s) in the staged tree:\n` +
           `${secretScan.format(hits)}\n\n` +
-          `nothing was committed. remove or relocate these, then push again.\n`,
+          `nothing was committed. remove or relocate these, then push again. ` +
+          `${reverted ? "the env repo was rolled back to its last commit" : "WARNING: the env repo could not be rolled back — later runs will block until it is clean"}.\n`,
       );
       return ExitCode.SecretBlocked;
     }

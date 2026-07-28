@@ -138,6 +138,7 @@ test("a planted secret blocks the push with exit 3 and commits nothing", async (
     assert.equal(await push(quiet), 3);
     assert.equal(remoteCommitCount(sb.remote), before);
     assert.equal(remoteFiles(sb.remote).some((f) => f.startsWith("skills/leaky/")), false);
+    assert.equal(worktreeStatus(envRepo(sb.home)), "", "a blocked push must undo its own write");
   } finally {
     sb.cleanup();
   }
@@ -157,6 +158,10 @@ test("a secret outside skills/ blocks the push just the same", async () => {
 
     assert.equal(await push(quiet), ExitCode.SecretBlocked);
     assert.equal(remoteCommitCount(sb.remote), before);
+    // This is the hit no rerun can clear on its own: nothing re-copies this file, so left in
+    // place it blocks every later push and sync over bytes the store never had.
+    assert.equal(worktreeStatus(envRepo(sb.home)), "");
+    assert.equal(await push(quiet), ExitCode.Clean, "and the block must not outlive the removal");
   } finally {
     sb.cleanup();
   }
