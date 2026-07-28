@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { ExitCode, mutex } from "@agentbase/core";
 import { init } from "../src/commands/init.js";
@@ -16,6 +17,7 @@ import {
   remoteCommitCount,
   commitToRemote,
   rejectPushes,
+  pushAttempts,
   captureStderr,
   envRepo,
   worktreeStatus,
@@ -25,6 +27,17 @@ import {
 
 const lockOf = (home: string) =>
   JSON.parse(readFileSync(join(home, ".agentbase", "env", "agentbase.lock.json"), "utf8"));
+
+/** A pid that certainly names nothing: a child run to completion, so node has reaped it. */
+function deadPid(): number {
+  const child = spawnSync(process.execPath, ["-e", ""]);
+  const pid = child.pid as number;
+  assert.throws(
+    () => process.kill(pid, 0),
+    "the fixture pid is still alive — this would silently become the live-holder test",
+  );
+  return pid;
+}
 
 test("push writes lock + bytes and pushes them", async () => {
   const sb = sandbox();
@@ -186,12 +199,30 @@ test("a lock held by a live process refuses the run instead of racing it", async
   }
 });
 
-test("a lock naming no live holder is reclaimed, not obeyed forever", async () => {
+// The reclaim branch proper: a pid that WAS a process. `Number("".trim())` is 0, which is
+// falsy, so an empty lock file short-circuits `holder && isAlive(holder)` and never reaches the
+// liveness check at all — the case below covers a truncated write, not a dead holder.
+test("a lock naming a holder that has exited is reclaimed, not obeyed forever", async () => {
   const sb = sandbox();
   try {
     seedStore(sb.home);
     await init({ repo: sb.remote }, quiet);
-    // what a SIGKILL mid-write leaves: the file exists, its holder does not
+
+    const dead = deadPid();
+    writeFileSync(join(sb.home, ".agentbase", "lock"), String(dead));
+
+    assert.equal(await push(quiet), ExitCode.Clean);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("a lock file left truncated by an interrupted write is reclaimed too", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    // a SIGKILL between `open(wx)` and the write: the file exists, it names nobody
     writeFileSync(join(sb.home, ".agentbase", "lock"), "");
 
     assert.equal(await push(quiet), ExitCode.Clean);
@@ -203,7 +234,12 @@ test("a lock naming no live holder is reclaimed, not obeyed forever", async () =
 // The retry loop had never iterated past its first attempt. A remote that refuses every push
 // without ever diverging makes each rebase a no-op success, so nothing but the attempt budget
 // can end the loop.
-test("a remote that refuses every push gives up on the retry budget", async () => {
+//
+// The witness is the remote's own count of pushes it refused. `after 3 attempts` in stderr
+// only pins the constant the message interpolates — a loop that gave up after one pass prints
+// the same line, and coverage cannot separate them either, since every iteration runs the same
+// lines.
+test("a remote that refuses every push is retried exactly PUSH_RETRIES times", async () => {
   const sb = sandbox();
   try {
     seedStore(sb.home);
@@ -220,6 +256,11 @@ test("a remote that refuses every push gives up on the retry budget", async () =
     } finally {
       err.restore();
     }
+    assert.equal(
+      pushAttempts(sb.remote),
+      3,
+      `the remote counted the pushes it refused (counter: ${sb.remote}/push-attempts)`,
+    );
     assert.match(err.lines(), /after 3 attempts/);
     assert.equal(remoteCommitCount(sb.remote), before);
   } finally {
