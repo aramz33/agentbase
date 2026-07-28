@@ -107,13 +107,22 @@ export function seedStore(home: string): void {
 }
 
 /**
+ * Point the process at a device that already exists. `secondHome` only ever switches one way,
+ * so the return leg of a round trip — back to A once B has published — had no way to be
+ * written. → round-trip.test.ts
+ */
+export function useHome(home: string): void {
+  process.env.HOME = home;
+}
+
+/**
  * A second device against the same remote. Lives beside the first home under the sandbox
  * root, so the original `cleanup()` still removes it.
  */
 export function secondHome(sb: Sandbox): string {
   const home = join(dirname(sb.home), "home-b");
   mkdirSync(home, { recursive: true });
-  process.env.HOME = home;
+  useHome(home);
   return home;
 }
 
@@ -204,6 +213,11 @@ export function rejectPushes(remote: string): void {
       `echo 'rejected by test hook' >&2\nexit 1\n`,
   );
   chmodSync(hook, 0o755);
+}
+
+/** Let the remote accept pushes again — a network that comes back, not a repo that changed. */
+export function allowPushes(remote: string): void {
+  rmSync(join(remote, "hooks", "pre-receive"), { force: true });
 }
 
 /** How many pushes the remote has received since `rejectPushes` was installed. */

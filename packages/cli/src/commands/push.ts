@@ -75,9 +75,20 @@ export async function push(log = console.log): Promise<number> {
     }
     log("gate    0 secret hits");
 
-    // 6. commit + push, bounded retry on a racing remote
+    // 6. commit + push, bounded retry on a racing remote.
+    //
+    //    An unchanged tree is NOT proof there is nothing to send. The commit is built before
+    //    the retry loop, so a spent budget leaves it on the branch, unpublished — and from
+    //    then on the tree matches HEAD every run, so returning here would report "already in
+    //    sync" forever over an edit no other machine can ever see. What decides is whether the
+    //    branch is ahead of origin, not whether this run is the one that committed.
+    //
+    //    Still a local read: `aheadBehind` reads the tracking ref, so an idle machine that
+    //    genuinely has nothing to send never touches the network — this runs from SessionEnd.
+    //    → LOG 2026-07-28
     const committed = await git.commitAll(cfg.repoPath, `sync: ${cfg.machineId}`);
-    if (!committed) {
+    const divergence = await git.aheadBehind(cfg.repoPath);
+    if (!committed && divergence !== undefined && divergence.ahead === 0) {
       log("push    nothing to commit — already in sync");
       return ExitCode.Clean;
     }

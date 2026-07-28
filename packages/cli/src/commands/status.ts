@@ -7,7 +7,6 @@
 // That trade is NOT bought back by `behind`: with no fetch there is no ref to count against,
 // so a never-fetched clone reads 0 and a stale one is invisible either way. What the report
 // owes the reader is the caveat, not a number it cannot stand behind. → renderDivergence
-import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
   ExitCode,
@@ -23,7 +22,6 @@ import {
   manifest,
   type Op,
   type SkillState,
-  type DestinationSkill,
 } from "@agentbase/core";
 
 export interface StatusOptions {
@@ -54,25 +52,12 @@ export async function status(opts: StatusOptions = {}, log = console.log): Promi
   // being cheap enough to run any time. Fine by hand; the wrong bar the day a hook calls it.
   const diskHash = new Map(state.skills.map((s) => [s.name, store.hashSkillDir(s.dir)]));
 
-  // 1. drift, device <- repo: literally the plan `apply` would execute. Keyed on bytes and
-  //    never on ~/.claude link state — 32 store skills carry no link on the real machine, and
-  //    counting those as drift would report a permanent, unfixable 32. → apply-plan.ts
-  //
-  // ponytail: this loop and apply's are two hand-written readings of the same destination, and
-  // they ALREADY disagree — apply asks `existsSync`, this asks `store.readSkills`, which
-  // filters on `isDirectory()` and so answers false for a symlinked store entry. Latent only
-  // because the store holds none today. The fix is one `readDestination` in core, and it wants
-  // its own pass rather than a drive-by here. → apply.ts step 2
-  const dest = new Map<string, DestinationSkill>();
-  for (const ref of lock.skills) {
-    const hash = diskHash.get(ref.name);
-    if (hash === undefined) continue; // absent → the planner installs
-    dest.set(ref.name, {
-      diskHash: hash,
-      lastAppliedHash: baselines[ref.name],
-      hasNestedGit: existsSync(join(paths.agentsSkills, ref.name, ".git")),
-    });
-  }
+  // 1. drift, device <- repo: literally the plan `apply` would execute — the same
+  //    `readDestination`, so the two commands cannot answer differently about the same store.
+  //    Keyed on bytes and never on ~/.claude link state — 32 store skills carry no link on the
+  //    real machine, and counting those as drift would report a permanent, unfixable 32.
+  //    → apply-plan.ts
+  const dest = store.readDestination(paths, lock.skills, baselines, diskHash);
   const ops = applyPlan.computePlan({
     refs: lock.skills,
     dest,
@@ -88,6 +73,11 @@ export async function status(opts: StatusOptions = {}, log = console.log): Promi
   // 2. drift, device -> repo: what a push from here would add. `diff(repo, local)` reads
   //    `added` as "on this machine, not in the repo"; `removed`/`changed` are the same facts
   //    the plan above already states, so only `added` is reported.
+  //
+  //    This axis reads `readSkills`, NOT `readDestination`, and that is not the divergence
+  //    readDestination exists to end: the question here is what `push` would carry, and `push`
+  //    enumerates the store the same way. Two different questions, two right readers — whether
+  //    the store enumeration should see a symlinked dir at all is `readSkills`' own call.
   const shared = overlay.selectShared(state.skills, (s) => store.classifySkillDir(s.name));
   const local = lockfile.build(
     { ...state, skills: shared },
@@ -96,14 +86,15 @@ export async function status(opts: StatusOptions = {}, log = console.log): Promi
   const outgoing = lockfile.diff(lock, local);
 
   // 3. the fork axis — local bytes vs their declared origin, for everything the lock names
-  //    and this machine actually holds.
+  //    and this machine actually holds. Same destination as the plan, deliberately: a skill the
+  //    planner is about to install cannot be one the fork axis silently omits.
   const fork: Record<SkillState, string[]> = {
     pristine: [], forked: [], collision: [], authored: [], "no-source": [],
   };
   for (const ref of lock.skills) {
-    const hash = diskHash.get(ref.name);
-    if (hash === undefined) continue;
-    fork[forkHashing.classify({ ref, diskHash: hash, lastAppliedHash: baselines[ref.name] })]
+    const d = dest.get(ref.name);
+    if (d?.diskHash === undefined) continue;
+    fork[forkHashing.classify({ ref, diskHash: d.diskHash, lastAppliedHash: d.lastAppliedHash })]
       .push(ref.name);
   }
 
@@ -115,15 +106,18 @@ export async function status(opts: StatusOptions = {}, log = console.log): Promi
     outgoing.skills.added.length +
     outgoing.plugins.added.length +
     outgoing.marketplaces.added.length;
-  // ponytail: `?? 0` reads an unknown divergence as clean, the same shape of claim `doctor`'s
-  // `healthy` just stopped making. Needs a tri-state verdict here too, which is a spec call.
+  // An unknown divergence is not a clean one. `?? 0` read a clone with no tracking ref as even
+  // with origin — the exact claim `renderDivergence` two lines of output later refuses to make,
+  // and the same shape of false green `doctor` stopped printing. No third verdict is needed:
+  // `clean` is a promise, and a promise that cannot be checked is not kept. → LOG 2026-07-28
   const clean =
     ops.length === 0 &&
     pluginOps.length === 0 &&
     pushCount === 0 &&
     failed.length === 0 &&
-    (divergence?.ahead ?? 0) === 0 &&
-    (divergence?.behind ?? 0) === 0;
+    divergence !== undefined &&
+    divergence.ahead === 0 &&
+    divergence.behind === 0;
 
   if (opts.json) {
     log(

@@ -1,8 +1,6 @@
 // `apply` — reconstruct this machine from the env repo. The return half of `push`.
 // Order is pull -> plan -> execute -> record (ARCHITECTURE §3). Additive: it installs and
 // updates, it never removes. Removal is `--prune`, which is not on this path.
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 import {
   ExitCode,
   resolveStorePaths,
@@ -16,7 +14,6 @@ import {
   manifest,
   mutex,
   type Op,
-  type DestinationSkill,
   type ResultManifest,
 } from "@agentbase/core";
 
@@ -67,22 +64,10 @@ export async function apply(
     const lock = lockfile.parse(raw);
 
     // 2. read the destination once, then plan purely.
-    //    ponytail: `status` builds this same map its own way and already differs on a
-    //    symlinked store entry. → status.ts
     const baselines = manifest.baselines(paths);
-    const dest = new Map<string, DestinationSkill>();
-    for (const ref of lock.skills) {
-      const dir = join(paths.agentsSkills, ref.name);
-      if (!existsSync(dir)) continue; // absent → the planner installs
-      dest.set(ref.name, {
-        diskHash: store.hashSkillDir(dir),
-        lastAppliedHash: baselines[ref.name],
-        hasNestedGit: existsSync(join(dir, ".git")),
-      });
-    }
     const ops = applyPlan.computePlan({
       refs: lock.skills,
-      dest,
+      dest: store.readDestination(paths, lock.skills, baselines),
       repoSkills: new Set(repo.listSkills(cfg.repoPath)),
     });
 

@@ -251,13 +251,19 @@ test("a clone with no origin ref says so — it does not read as even", async ()
     await git.git(join(sb.home, ".agentbase", "env"), "update-ref", "-d", "refs/remotes/origin/main");
 
     const r = recorder();
-    await status({}, r.log);
+    // and the verdict follows the rendering: a divergence nothing can check is not clean,
+    // even on a machine whose store, plan and pending list are all empty.
+    assert.equal(await status({}, r.log), ExitCode.Drift);
     assert.match(r.text, /no origin ref — never fetched/);
     assert.doesNotMatch(r.text, /even with origin/);
 
     const j = recorder();
-    await status({ json: true }, j.log);
-    const out = JSON.parse(j.text) as { repo: { ahead: number | null; behind: number | null } };
+    assert.equal(await status({ json: true }, j.log), ExitCode.Drift);
+    const out = JSON.parse(j.text) as {
+      clean: boolean;
+      repo: { ahead: number | null; behind: number | null };
+    };
+    assert.equal(out.clean, false);
     assert.equal(out.repo.ahead, null);
     assert.equal(out.repo.behind, null);
   } finally {

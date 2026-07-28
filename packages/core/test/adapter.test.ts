@@ -26,6 +26,7 @@ import {
   classifySkillDir,
   ensureSymlink,
   inspectLink,
+  readDestination,
 } from "../src/store/claude.js";
 import { hashFolder } from "../src/fork-hashing.js";
 
@@ -371,6 +372,31 @@ test("an already-correct link is reported, not rewritten", () => {
     writeFileSync(join(src, "SKILL.md"), "# x\n");
     assert.equal(stageAndSwapSkill("x", src, paths), "linked");
     assert.equal(ensureSymlink("x", paths), "already");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("readDestination sees a symlinked store entry that readSkills filters out", () => {
+  // The divergence this function exists to end: `readSkills` filters on `isDirectory()`, which
+  // a symlink answers false to, so `status` (which planned off that list) and `apply` (which
+  // asked `existsSync`) produced different plans for the same store. Presence is presence.
+  const home = seedHome();
+  try {
+    const paths = resolveStorePaths({ HOME: home });
+    const real = join(home, "elsewhere", "linked");
+    mkdirSync(real, { recursive: true });
+    writeFileSync(join(real, "SKILL.md"), "# linked\n");
+    symlinkSync(real, join(paths.agentsSkills, "linked"), "dir");
+
+    assert.equal(
+      readSkills(paths).some((s) => s.name === "linked"),
+      false,
+      "precondition: readSkills is the reader that cannot see it",
+    );
+
+    const dest = readDestination(paths, [{ name: "linked", originClass: "authored" }], {});
+    assert.equal(dest.get("linked")?.diskHash, hashSkillDir(real));
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

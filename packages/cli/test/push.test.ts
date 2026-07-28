@@ -17,6 +17,7 @@ import {
   remoteCommitCount,
   commitToRemote,
   rejectPushes,
+  allowPushes,
   pushAttempts,
   captureStderr,
   envRepo,
@@ -122,7 +123,14 @@ test("an executable skill script stays executable in the repo", async () => {
   }
 });
 
-test("a second push with no changes commits nothing", async () => {
+// The idle run must also stay OFF the network. `push` fires from SessionEnd, so a machine with
+// nothing to send and no connection has to exit 0 rather than burn the retry budget on a remote
+// it cannot reach — which is what deciding on `ahead` rather than on `committed` buys.
+//
+// An unreachable origin is the only witness available. `rejectPushes` cannot serve here: git
+// answers "Everything up-to-date" locally and never opens a receive-pack, so its hook does not
+// run and its counter stays 0 whether or not the push was attempted.
+test("a second push with no changes commits nothing and never reaches the remote", async () => {
   const sb = sandbox();
   try {
     seedStore(sb.home);
@@ -130,7 +138,10 @@ test("a second push with no changes commits nothing", async () => {
     await push(quiet);
     const before = remoteCommitCount(sb.remote);
 
-    assert.equal(await push(quiet), 0);
+    const gone = join(sb.remote, "..", "no-such-remote.git");
+    spawnSync("git", ["-C", envRepo(sb.home), "remote", "set-url", "origin", gone]);
+
+    assert.equal(await push(quiet), 0, "an idle push went to an origin it could not reach");
     assert.equal(remoteCommitCount(sb.remote), before);
   } finally {
     sb.cleanup();
@@ -335,6 +346,41 @@ test("a skill this machine lacks survives someone else's push, bytes and lock re
       lock.skills.some((s: { name: string }) => s.name === "caveman"),
       "bytes without a lock ref are invisible to a fresh machine",
     );
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// The other half of the retry budget: what the machine is left holding once it is spent.
+//
+// The commit is already built when the loop starts, so an exhausted budget leaves it on the
+// branch and unpublished. `commitAll` then finds the tree unchanged on every later run and
+// reports "nothing to commit — already in sync" — exit 0, forever, over an edit no other
+// machine will ever see. The wedge is silent, which is what makes it worth a test.
+test("a commit stranded by an exhausted retry budget is published by the next push", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+    const before = remoteCommitCount(sb.remote);
+
+    rejectPushes(sb.remote);
+    writeFileSync(join(sb.home, ".agents", "skills", "caveman", "SKILL.md"), "# changed\n");
+    const err = captureStderr();
+    try {
+      assert.equal(await push(quiet), ExitCode.Conflict);
+    } finally {
+      err.restore();
+    }
+    assert.equal(remoteCommitCount(sb.remote), before, "nothing reached the remote");
+
+    // The remote recovers. Nothing on this machine changed in between, so the commit built
+    // above is the only copy of that edit.
+    allowPushes(sb.remote);
+    assert.equal(await push(quiet), ExitCode.Clean);
+    assert.equal(remoteCommitCount(sb.remote), before + 1, "the stranded commit was never sent");
+    assert.match(remoteFile(sb.remote, "skills/caveman/SKILL.md"), /# changed/);
   } finally {
     sb.cleanup();
   }

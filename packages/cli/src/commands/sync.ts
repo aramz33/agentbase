@@ -4,7 +4,6 @@
 // Composition, not reclassification: apply plans first, and only its `conflict` skips reach
 // the picker. Anything apply can settle alone (install, relink, identical bytes) is settled by
 // `apply`, deliberately — sync is not a second reconciler.
-import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { createInterface } from "node:readline/promises";
@@ -24,7 +23,6 @@ import {
   type Conflict,
   type Publishable,
   type Side,
-  type DestinationSkill,
 } from "@agentbase/core";
 
 export interface SyncOptions {
@@ -60,21 +58,10 @@ export async function sync(opts: SyncOptions = {}, log = console.log, ask?: Ask)
     const local = store.readSkills(paths);
     const baselines = manifest.baselines(paths);
 
-    const dest = new Map<string, DestinationSkill>();
-    for (const ref of lock.skills) {
-      const dir = join(paths.agentsSkills, ref.name);
-      if (!existsSync(dir)) continue;
-      dest.set(ref.name, {
-        diskHash: store.hashSkillDir(dir),
-        lastAppliedHash: baselines[ref.name],
-        hasNestedGit: existsSync(join(dir, ".git")),
-      });
-    }
-
     const plan = syncPlan.computeSyncPlan({
       ops: applyPlan.computePlan({
         refs: lock.skills,
-        dest,
+        dest: store.readDestination(paths, lock.skills, baselines),
         repoSkills: new Set(repo.listSkills(cfg.repoPath)),
       }),
       refs: lock.skills,

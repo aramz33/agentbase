@@ -1,7 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { build, parse, serialize, diff, sameContent, mergeUnion } from "../src/lockfile.js";
+import { readFileSync } from "node:fs";
 import type { StoreState, Lock } from "../src/index.js";
+
+type SchemaProps = { properties: Record<string, unknown> };
+type SchemaShape = SchemaProps & { $defs: Record<"skill" | "plugin" | "marketplace", SchemaProps> };
 
 // Real-store subset: a github marketplace, a git-url marketplace, a SHA-only-pin plugin,
 // a sourced skill, and one untracked (authored) skill.
@@ -143,4 +147,27 @@ test("mergeUnion keeps the other machine's skills and plugins, local wins on ove
 test("mergeUnion with no previous lock is the identity", () => {
   const mine = build(state, { now: "t" });
   assert.deepEqual(mergeUnion(mine, undefined, new Set()), mine);
+});
+
+test("docs/lock.schema.json declares exactly the keys a built lock carries", () => {
+  // The schema is `additionalProperties: false` and nothing validates against it, so it rotted
+  // silently: `modifiedAt` landed in every lock and the schema went on rejecting all of them.
+  // Key sets, not a validator — that is the whole check, and it costs no dependency.
+  const schema = JSON.parse(
+    readFileSync(new URL("../../../docs/lock.schema.json", import.meta.url), "utf8"),
+  ) as SchemaShape;
+
+  // one fixture carrying every optional field, so set equality is the honest assertion
+  const lock = build(
+    { ...state, skills: state.skills.map((s) => ({ ...s, modifiedAt: "2026-07-27T12:00:00.000Z" })) },
+    { now: "2026-07-23T00:00:00.000Z", hashOf: () => "v1:abc" },
+  );
+
+  const declared = (o: { properties: Record<string, unknown> }) => Object.keys(o.properties).sort();
+  const emitted = (items: object[]) => [...new Set(items.flatMap((i) => Object.keys(i)))].sort();
+
+  assert.deepEqual(declared(schema), Object.keys(lock).sort());
+  assert.deepEqual(declared(schema.$defs.skill), emitted(lock.skills));
+  assert.deepEqual(declared(schema.$defs.plugin), emitted(lock.plugins));
+  assert.deepEqual(declared(schema.$defs.marketplace), emitted(lock.marketplaces));
 });
