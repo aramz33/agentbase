@@ -82,11 +82,29 @@ export async function sync(opts: SyncOptions = {}, log = console.log, ask?: Ask)
       bucketOf: store.classifySkillDir,
     });
 
-    if (plan.conflicts.length === 0 && plan.publish.length === 0) {
-      log("sync    nothing to resolve");
-      return ExitCode.Clean;
+    const idle = plan.conflicts.length === 0 && plan.publish.length === 0;
+    log(
+      idle
+        ? "sync    nothing to resolve"
+        : `sync    ${plan.conflicts.length} conflict · ${plan.publish.length} here only`,
+    );
+
+    // sync builds its lock side with an empty plugin list, so plugins can only carry forward
+    // from what the repo already held: this machine's stay invisible until a push. Saying so
+    // is the whole fix — publishing them here would give the lock's plugin section a second
+    // writer, and `push` owns it.
+    //
+    // ponytail: a note, not a publish. If forgetting `push` keeps biting, publish them — the
+    // union merge tolerates two writers of the section; the reason not to is ownership.
+    const inLock = new Set(lock.plugins.map((p) => `${p.name}@${p.marketplace}`));
+    const unpublished = store
+      .readPlugins(paths)
+      .filter((p) => !inLock.has(`${p.name}@${p.marketplace}`)).length;
+    if (unpublished > 0) {
+      log(`note    ${unpublished} plugin(s) not in the lock — run: agentbase push`);
     }
-    log(`sync    ${plan.conflicts.length} conflict · ${plan.publish.length} here only`);
+
+    if (idle) return ExitCode.Clean;
 
     const rl = opts.newest || ask ? undefined : createInterface({ input: process.stdin, output: process.stdout });
     const prompt: Ask = ask ?? (async (q) => (rl ? (await rl.question(q)).trim() : ""));
@@ -130,9 +148,20 @@ export async function sync(opts: SyncOptions = {}, log = console.log, ask?: Ask)
         // git history survives deleting the file.
         const hits = secretScan.scan(repo.readTree(cfg.repoPath));
         if (hits.length > 0) {
+          // The write above already landed in the clone, and the gate re-scans the WHOLE tree
+          // on every run — so returning here without undoing it wedges every later sync and
+          // push on a skill the user did not just touch. Nothing else writes this repo before
+          // the gate, so HEAD is exactly the pre-write state.
+          const reverted = await git.revertToHead(cfg.repoPath);
+          // The swaps above are not rolled back and must not be: those bytes are on disk, and
+          // the baseline describing them is written here. Skipping it would leave a baseline
+          // naming bytes that are gone — which reads as `forked`, so apply guards the skill
+          // and refuses it from then on, over a run that reported committing nothing.
+          manifest.write(paths, { ...next, appliedAt: new Date().toISOString() });
           process.stderr.write(
             `BLOCKED — ${hits.length} possible secret(s) in the staged tree:\n` +
-              `${secretScan.format(hits)}\n\nnothing was committed.\n`,
+              `${secretScan.format(hits)}\n\nnothing was committed. ` +
+              `${reverted ? "the env repo was rolled back to its last commit" : "WARNING: the env repo could not be rolled back — later runs will block until it is clean"}.\n`,
           );
           return ExitCode.SecretBlocked;
         }

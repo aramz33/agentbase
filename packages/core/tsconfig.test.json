@@ -1,0 +1,12 @@
+// Type-checks the tests, which the build cannot: `tsconfig.json` is rootDir-pinned to `src`
+// and tsx is transpile-only, so without this file nothing ever reads test/*.ts for types.
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "declaration": false,
+    "declarationMap": false,
+    "sourceMap": false
+  },
+  "include": ["src", "test"]
+}

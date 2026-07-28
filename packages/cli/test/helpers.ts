@@ -1,6 +1,7 @@
 // Sandbox harness: a throwaway $HOME + a local bare remote. No network, no GitHub.
-import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, chmodSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 
@@ -131,12 +132,109 @@ export function remoteMode(remote: string, path: string): string {
   return out.split(/\s+/)[0] ?? "";
 }
 
+/** Content of a path as the remote actually committed it, not as the clone left it. */
+export function remoteFile(remote: string, path: string): string {
+  return execFileSync("git", ["-C", remote, "show", `main:${path}`], { encoding: "utf8" });
+}
+
 export function remoteCommitCount(remote: string): number {
   const out = execFileSync("git", ["-C", remote, "rev-list", "--count", "main"], { encoding: "utf8" });
   return Number(out.trim());
 }
 
+/** The env repo clone this machine works in — where the gate scans and the commit is built. */
+export function envRepo(home: string): string {
+  return join(home, ".agentbase", "env");
+}
+
+/** Empty means the clone matches HEAD: nothing staged, nothing modified, nothing untracked. */
+export function worktreeStatus(repoPath: string): string {
+  return execFileSync("git", ["-C", repoPath, "status", "--porcelain"], { encoding: "utf8" }).trim();
+}
+
+/**
+ * One token the scanner actually fires on. Shared rather than retyped: `isLiveSecret` rejects
+ * sequential runs, word-only bodies and low entropy, so an invented string quietly makes the
+ * gate a no-op and the test asserts nothing.
+ */
+export const LIVE_TOKEN = "ghp_aB3xY9zQ7mK2pL5vN8rT4wS6dF1gH0jC2eR";
+
+/**
+ * A change that reaches the remote from somewhere that is not this machine — the other device
+ * in a two-machine race, without standing up a second store for it.
+ */
+export function commitToRemote(remote: string, path: string, content: string): void {
+  const work = mkdtempSync(join(tmpdir(), "agentbase-other-"));
+  execFileSync("git", ["clone", "-q", remote, work]);
+  mkdirSync(dirname(join(work, path)), { recursive: true });
+  writeFileSync(join(work, path), content);
+  execFileSync("git", ["-C", work, "add", "-A"]);
+  execFileSync("git", ["-C", work, "commit", "-q", "-m", "from another machine"]);
+  execFileSync("git", ["-C", work, "push", "-q", "origin", "main"]);
+  rmSync(work, { recursive: true, force: true });
+}
+
+/** Feeds a picker a fixed script; fails loudly if it asks more than it was told. */
+export function answers(...script: string[]): (q: string) => Promise<string> {
+  const queue = [...script];
+  return async (q: string) => {
+    const next = queue.shift();
+    assert.notEqual(next, undefined, `picker asked an unscripted question: ${q}`);
+    return next as string;
+  };
+}
+
+const PUSH_ATTEMPTS = "push-attempts";
+
+/**
+ * Make the bare remote reject every push while leaving fetch intact — a remote that refuses
+ * without diverging, which is what drives the retry loop past its first attempt.
+ *
+ * The hook also appends a byte per invocation. Asserting the message ("after 3 attempts")
+ * would only pin the constant the message interpolates: a loop that broke after one pass
+ * prints the same line, and line coverage cannot tell the difference either, because every
+ * iteration runs the same lines. The count is the only witness of the iteration.
+ */
+export function rejectPushes(remote: string): void {
+  const hook = join(remote, "hooks", "pre-receive");
+  mkdirSync(dirname(hook), { recursive: true });
+  writeFileSync(
+    hook,
+    `#!/bin/sh\nprintf x >> ${JSON.stringify(join(remote, PUSH_ATTEMPTS))}\n` +
+      `echo 'rejected by test hook' >&2\nexit 1\n`,
+  );
+  chmodSync(hook, 0o755);
+}
+
+/** How many pushes the remote has received since `rejectPushes` was installed. */
+export function pushAttempts(remote: string): number {
+  const counter = join(remote, PUSH_ATTEMPTS);
+  return existsSync(counter) ? readFileSync(counter, "utf8").length : 0;
+}
+
+/** Capture what a command wrote to stderr; restores the real stream on the returned call. */
+export function captureStderr(): { lines: () => string; restore: () => void } {
+  const real = process.stderr.write.bind(process.stderr);
+  let buf = "";
+  process.stderr.write = ((chunk: string | Uint8Array): boolean => {
+    buf += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    return true;
+  }) as typeof process.stderr.write;
+  return {
+    lines: () => buf,
+    restore: () => {
+      process.stderr.write = real;
+    },
+  };
+}
+
 export const quiet = (): void => {};
+
+/** Collects the command's stdout lines so a plan can be asserted on. */
+export function recorder(): { lines: string[]; log: (s: string) => void } {
+  const lines: string[] = [];
+  return { lines, log: (s: string) => lines.push(s) };
+}
 
 /**
  * Package-runner stub. Tests must never shell out to the real `claude` CLI: the sandbox only
