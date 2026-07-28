@@ -15,7 +15,11 @@ jobs:
   build-test:
     runs-on: ubuntu-latest
     steps:
+      # Nothing here performs an authenticated git operation, so the checkout token has no
+      # reason to stay in .git/config while repo-controlled test code runs.
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # 22, not 20: the --test-coverage-* thresholds below land in 22.8 (and
       # --test-coverage-include in 22.5) — see the root package's engines floor.
