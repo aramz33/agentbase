@@ -7,6 +7,7 @@ import {
   readFileSync,
   rmSync,
   realpathSync,
+  readlinkSync,
   symlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -223,6 +224,48 @@ test("a real dir identical to its twin is relinked — pure cleanup", () => {
     assert.equal(
       realpathSync(join(paths.claudeSkills, "context7-mcp")),
       realpathSync(join(paths.agentsSkills, "context7-mcp")),
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a dangling link is left standing, never silently repaired", () => {
+  // apply only reaches `ensureSymlink` for a skill it has just written, so the target it wants
+  // exists — a link to nothing sitting at that name is someone else's artifact, and adopting
+  // the name would hide whatever went wrong. `doctor` reports it apart from `foreign`.
+  const home = seedHome();
+  try {
+    const paths = resolveStorePaths({ HOME: home });
+    mkdirSync(paths.claudeSkills, { recursive: true });
+    const link = join(paths.claudeSkills, "caveman");
+    symlinkSync(join(paths.agentsSkills, "never-installed"), link);
+
+    assert.equal(inspectLink("caveman", paths), "dangling");
+    assert.equal(ensureSymlink("caveman", paths), "skipped-foreign");
+    // still broken, still pointing where it did — nothing was adopted or repointed
+    assert.equal(readlinkSync(link), join(paths.agentsSkills, "never-installed"));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a stale link is repointed, and the skill it pointed at survives", () => {
+  // A link INTO a store we manage, but at the wrong skill: ours to fix, unlike `foreign`.
+  // The repair unlinks — it must never follow the link and take the tree behind it.
+  const home = seedHome();
+  try {
+    const paths = resolveStorePaths({ HOME: home });
+    mkdirSync(paths.claudeSkills, { recursive: true });
+    const link = join(paths.claudeSkills, "caveman");
+    symlinkSync(join(paths.agentsSkills, "adam-vault"), link);
+
+    assert.equal(inspectLink("caveman", paths), "stale");
+    assert.equal(ensureSymlink("caveman", paths), "linked");
+    assert.equal(realpathSync(link), realpathSync(join(paths.agentsSkills, "caveman")));
+    assert.equal(
+      readFileSync(join(paths.agentsSkills, "adam-vault", "SKILL.md"), "utf8"),
+      "# adam-vault\n",
     );
   } finally {
     rmSync(home, { recursive: true, force: true });
