@@ -128,6 +128,27 @@ export async function isClean(dir: string): Promise<boolean> {
 }
 
 /**
+ * Drop the working tree back to HEAD: restore what was overwritten, remove what was added.
+ * One owner for the rollback both secret gates need — `push` and `sync` block on the same
+ * scan, so they must undo the same way.
+ *
+ * `reset --hard`, not `checkout -- .`: checkout copies the INDEX over the worktree, so it
+ * restores a staged write instead of undoing it, and refuses outright on unmerged paths.
+ * HEAD is the state a caller undoing its own write means.
+ *
+ * `clean` without `-x` on purpose — `machine.local.json` is ignored and per-machine, and
+ * blowing it away to undo a blocked write would be a second bug.
+ *
+ * The verdict comes from the tree, not from two exit codes: a caller that reports "rolled
+ * back" is claiming the tree is clean, so that is the question worth asking.
+ */
+export async function revertToHead(dir: string): Promise<boolean> {
+  await git(dir, "reset", "--hard", "HEAD");
+  await git(dir, "clean", "-fdq");
+  return isClean(dir);
+}
+
+/**
  * Undo a `pull --rebase` that stopped: end the rebase, then put the branch back on the tip
  * the fetch just brought in.
  *

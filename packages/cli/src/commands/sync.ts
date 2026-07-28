@@ -134,11 +134,11 @@ export async function sync(opts: SyncOptions = {}, log = console.log, ask?: Ask)
           // on every run — so returning here without undoing it wedges every later sync and
           // push on a skill the user did not just touch. Nothing else writes this repo before
           // the gate, so HEAD is exactly the pre-write state.
-          const reverted = await revert(cfg.repoPath);
+          const reverted = await git.revertToHead(cfg.repoPath);
           process.stderr.write(
             `BLOCKED — ${hits.length} possible secret(s) in the staged tree:\n` +
               `${secretScan.format(hits)}\n\nnothing was committed. ` +
-              `${reverted ? "the env repo was rolled back to origin" : "WARNING: the env repo could not be rolled back — later runs will block until it is clean"}.\n`,
+              `${reverted ? "the env repo was rolled back to its last commit" : "WARNING: the env repo could not be rolled back — later runs will block until it is clean"}.\n`,
           );
           return ExitCode.SecretBlocked;
         }
@@ -171,17 +171,6 @@ export async function sync(opts: SyncOptions = {}, log = console.log, ask?: Ask)
       rl?.close();
     }
   });
-}
-
-/**
- * Drop the working tree back to HEAD: restore what was overwritten, remove what was added.
- * `clean` without `-x` on purpose — `machine.local.json` is ignored and per-machine, and
- * blowing it away to undo a blocked write would be a second bug.
- */
-async function revert(repoPath: string): Promise<boolean> {
-  const restored = await git.git(repoPath, "checkout", "--", ".");
-  const cleaned = await git.git(repoPath, "clean", "-fdq");
-  return restored.code === 0 && cleaned.code === 0;
 }
 
 const defaultOf = (c: Conflict): Side | "skip" => c.newer ?? "skip";
