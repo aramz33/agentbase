@@ -142,6 +142,46 @@ test("--newest resolves conflicts unattended but never publishes", async () => {
   }
 });
 
+/**
+ * The suite itself runs non-TTY, so `sync` with no injected `ask` is the real unattended shape —
+ * the one that used to print its question into a closed stdin and exit 0. Nothing else in this
+ * file omits `answers()`, which is why the bug survived a green suite.
+ */
+test("sync refuses a non-TTY instead of prompting into the void", async () => {
+  const sb = sandbox();
+  try {
+    await divergedB(sb, true);
+    await apply({}, quiet, noPackages);
+
+    assert.equal(await sync({}, quiet), ExitCode.Conflict);
+    assert.equal(
+      existsSync(join(sb.home, ".agentbase", "lock")),
+      false,
+      "refused before the mutex, so no later run is wedged",
+    );
+
+    // and the documented unattended path still works on the same conflict
+    assert.equal(await sync({ newest: true }, quiet), ExitCode.Clean);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("the refusal does not wait for a conflict to exist", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+
+    // nothing to resolve at all — a guard that only fires on the runs that happen to conflict
+    // is silent for weeks, then wrong on the one session that mattered
+    assert.equal(await sync({}, quiet), ExitCode.Conflict);
+  } finally {
+    sb.cleanup();
+  }
+});
+
 // `enter` is the default path, already covered above. These are the explicit keys, and the
 // point of them is that they must beat the default — otherwise the picker is an expensive way
 // to print what newest-wins was going to do anyway.

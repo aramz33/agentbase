@@ -20,6 +20,7 @@ import {
   config,
   manifest,
   mutex,
+  tty,
   type Conflict,
   type Publishable,
   type Side,
@@ -38,6 +39,18 @@ export async function sync(opts: SyncOptions = {}, log = console.log, ask?: Ask)
   if (!cfg) {
     process.stderr.write("not initialised on this machine — run: agentbase init --repo <url>\n");
     return ExitCode.Error;
+  }
+
+  // Refused here, before the mutex and before a single byte moves. Whether this run would have
+  // reached a prompt is not knowable until the plan exists, and a guard that only fires on the
+  // runs that happen to conflict is the exact shape of the bug it replaces: silent for weeks,
+  // then a false clean on the one session that mattered. `--newest` is the unattended
+  // invocation, and it is the only one. → LOG 2026-07-28
+  if (!opts.newest && !ask && !tty.isInteractive()) {
+    process.stderr.write(
+      "sync needs a terminal — rerun it in one, or use --newest for an unattended run\n",
+    );
+    return ExitCode.Conflict;
   }
 
   return mutex.withLock(paths.mutexPath, async () => {
