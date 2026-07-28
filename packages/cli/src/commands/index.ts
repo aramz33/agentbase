@@ -36,8 +36,10 @@ async function run(fn: () => Promise<number>): Promise<void> {
 }
 
 export function registerCommands(program: Command): void {
-  // Global flags live here, beside the code that reads them → wiki/cli-ux.md.
-  program.option("--json", "machine-readable output").option("--verbose", "verbose logging");
+  // Global flags live here, beside the code that reads them → wiki/cli-ux.md. `--verbose` was
+  // declared here and read by nothing in either package: a flag that advertises an output
+  // mode the CLI does not have. Re-add it with the code that honours it.
+  program.option("--json", "machine-readable output");
 
   program
     .command("init")
