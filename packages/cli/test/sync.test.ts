@@ -308,11 +308,18 @@ test("a blocked sync keeps the baselines for the swaps it already made", async (
     const b = secondHome(sb);
     await init({ repo: sb.remote }, quiet);
     await apply({}, quiet, noPackages);
-    writeFileSync(join(b, ".agents", "skills", "caveman", "SKILL.md"), "# B's edit\n");
+    const edited = join(b, ".agents", "skills", "caveman", "SKILL.md");
+    writeFileSync(edited, "# B's edit\n");
+    // pinned on both sides: left at real mtimes the two land in the same millisecond often
+    // enough to flip the newest-wins default between "mine" and "no usable timestamps", which
+    // makes the run's branch coverage — and one day an assertion — a coin toss
+    at(edited, "2026-07-27T18:00:00.000Z");
 
     // A moves the bytes on, so "take theirs" lands something B's baseline does not name
     process.env.HOME = sb.home;
-    writeFileSync(join(sb.home, ".agents", "skills", "caveman", "SKILL.md"), "# A v2\n");
+    const aSkill = join(sb.home, ".agents", "skills", "caveman", "SKILL.md");
+    writeFileSync(aSkill, "# A v2\n");
+    at(aSkill, "2026-07-27T12:00:00.000Z");
     await push(quiet);
     process.env.HOME = b;
 
