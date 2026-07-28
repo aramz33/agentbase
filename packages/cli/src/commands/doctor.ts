@@ -46,12 +46,11 @@ interface Check {
  */
 export function doctor(opts: DoctorOptions = {}, log = console.log): number {
   const paths = resolveStorePaths();
-  const cfg = config.read(paths);
   const checks = [
-    symlinks(paths),
-    marketplaces(paths),
-    forkHashes(paths, cfg?.repoPath),
-    secrets(cfg?.repoPath),
+    guard("symlinks", () => symlinks(paths)),
+    guard("marketplaces", () => marketplaces(paths)),
+    guard("fork-hashes", () => forkHashes(paths)),
+    guard("secrets", () => secrets(paths)),
     {
       name: "skill-cache",
       verdict: "unknown" as const,
@@ -90,6 +89,29 @@ export function doctor(opts: DoctorOptions = {}, log = console.log): number {
 }
 
 const SIGN: Record<Verdict, string> = { ok: "ok", warn: " !", unknown: " ?" };
+
+/**
+ * The header's promise, made structural: no single check can take the command down. A
+ * half-written `config.json`, `.skill-lock.json`, result-manifest or env-repo lock is exactly
+ * the state you run `doctor` in, and one check saying what it could not read beats an exit-4
+ * stack over the five that would have answered fine.
+ *
+ * Deliberately here and not pushed down into the readers, which stay loud everywhere else:
+ * `push` on a corrupt config must not report the machine uninitialised, and `apply` on a
+ * corrupt lock must halt rather than plan from an empty one.
+ */
+function guard(name: string, run: () => Check): Check {
+  try {
+    return run();
+  } catch (e) {
+    return {
+      name,
+      verdict: "unknown",
+      detail: `could not be read on this machine — ${(e as Error).message}`,
+      items: [],
+    };
+  }
+}
 
 /**
  * Quoted only when the bare name would lie. The real machine carries a marketplace checkout
@@ -197,7 +219,8 @@ function marketplaces(paths: ReturnType<typeof resolveStorePaths>): Check {
 }
 
 /** The fork-guard's held set: what `apply` will refuse to write until `sync` picks a side. */
-function forkHashes(paths: ReturnType<typeof resolveStorePaths>, repoPath?: string): Check {
+function forkHashes(paths: ReturnType<typeof resolveStorePaths>): Check {
+  const repoPath = config.read(paths)?.repoPath;
   const raw = repoPath !== undefined ? repo.readLock(repoPath) : undefined;
   if (!raw) {
     return {
@@ -231,7 +254,8 @@ function forkHashes(paths: ReturnType<typeof resolveStorePaths>, repoPath?: stri
 }
 
 /** Values the overlay stripped before committing; each one has to be re-entered by hand here. */
-function secrets(repoPath?: string): Check {
+function secrets(paths: ReturnType<typeof resolveStorePaths>): Check {
+  const repoPath = config.read(paths)?.repoPath;
   const meta = repoPath !== undefined ? repo.readMeta(repoPath) : undefined;
   if (!meta) {
     return {

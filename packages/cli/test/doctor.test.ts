@@ -210,6 +210,49 @@ test("a stray file where a link belongs is a finding, not a crash", async () => 
   }
 });
 
+test("no half-written file on doctor's read path can take the command down", async () => {
+  // The honest statement of what this command is for. Every file below is one you plausibly
+  // find truncated on the machine you are diagnosing — and each one was an exit-4 stack over
+  // the five checks that would have answered fine. The guard sits in doctor, not in the
+  // readers: `push` on a corrupt config must not report the machine uninitialised, and
+  // `apply` on a corrupt lock must halt rather than plan from {}.
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    linkAll(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+    await apply({}, quiet, noPackages); // so the result manifest exists to be broken
+    const env = join(sb.home, ".agentbase", "env");
+
+    const files = [
+      join(sb.home, ".agentbase", "config.json"),
+      join(sb.home, ".agentbase", "result-manifest.json"),
+      join(sb.home, ".agents", ".skill-lock.json"),
+      join(sb.home, ".claude", "plugins", "installed_plugins.json"),
+      join(sb.home, ".claude", "plugins", "known_marketplaces.json"),
+      join(env, "agentbase.lock.json"),
+      join(env, ".agentbase", "meta.json"),
+    ];
+
+    for (const file of files) {
+      const intact = readFileSync(file, "utf8");
+      writeFileSync(file, intact.slice(0, Math.ceil(intact.length / 2)));
+      const r = recorder();
+
+      const code = doctor({}, r.log);
+      assert.ok(code === ExitCode.Clean || code === ExitCode.Drift, `${file} exited ${code}`);
+      // whichever check lost its input, all six still report
+      const reported = r.lines.filter((l) => /^(ok| \?| !) \S/.test(l));
+      assert.equal(reported.length, 6, `${file}\n${r.text}`);
+
+      writeFileSync(file, intact);
+    }
+  } finally {
+    sb.cleanup();
+  }
+});
+
 test("a truncated meta.json costs one unknown check, not the command", async () => {
   const sb = sandbox();
   try {
