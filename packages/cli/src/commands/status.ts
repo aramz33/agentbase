@@ -126,7 +126,14 @@ export async function status(opts: StatusOptions = {}, log = console.log): Promi
             behind: divergence?.behind ?? null,
           },
           apply: {
-            skills: ops.map((o) => ({ kind: o.kind, name: o.name, reason: o.reason })),
+            // `conflict` beside `reason`, always a boolean: it is the field that exists so a
+            // consumer never has to string-match the sentence. → applyPlan.Op
+            skills: ops.map((o) => ({
+              kind: o.kind,
+              name: o.name,
+              reason: o.reason,
+              conflict: o.conflict === true,
+            })),
             packages: pluginOps.map((o) => ({ kind: o.kind, name: o.name })),
           },
           push: {

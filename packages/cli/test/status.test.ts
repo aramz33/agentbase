@@ -140,7 +140,7 @@ test("--json carries the same verdict as the rendered report", async () => {
     const out = JSON.parse(r.text) as {
       clean: boolean;
       repo: { branch: string; ahead: number | null };
-      apply: { skills: Array<{ kind: string; name: string }> };
+      apply: { skills: Array<{ kind: string; name: string; conflict: boolean }> };
       fork: Record<string, string[]>;
       pending: { failed: unknown[] };
     };
@@ -152,6 +152,8 @@ test("--json carries the same verdict as the rendered report", async () => {
       out.apply.skills.map((s) => `${s.kind} ${s.name}`).sort(),
       ["install caveman", "install humanizer", "install research-lookup"],
     );
+    // nothing to resolve here: `sync` has no side to choose between for a plain install
+    assert.deepEqual(out.apply.skills.map((s) => s.conflict), [false, false, false]);
     // nothing is installed here yet, so no skill can be classified on the fork axis
     assert.deepEqual(Object.values(out.fork).flat(), []);
     assert.deepEqual(out.pending.failed, []);
@@ -209,6 +211,29 @@ test("a stale clone is pending on its own, and only after something fetched", as
     assert.equal(await status({}, fetched.log), ExitCode.Drift);
     assert.match(fetched.text, /0 ahead · 1 behind origin/);
     assert.match(fetched.text, /apply\s+nothing to do/); // nothing on disk moved — only the ref
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("--json ships the conflict flag, not only the sentence explaining it", async () => {
+  // `Op.conflict` exists so a caller never has to string-match `reason` — and `reason` was the
+  // only one of the two that shipped. It is always a boolean: absent would be a third state a
+  // consumer has to interpret. → applyPlan.Op
+  const sb = sandbox();
+  try {
+    const b = await pushedFromA(sb);
+    await apply({}, quiet, noPackages);
+    writeFileSync(join(b, ".agents", "skills", "caveman", "SKILL.md"), "# edited by hand\n");
+
+    const r = recorder();
+    assert.equal(await status({ json: true }, r.log), ExitCode.Drift);
+    const out = JSON.parse(r.text) as {
+      apply: { skills: Array<{ name: string; reason: string; conflict: boolean }> };
+    };
+    assert.deepEqual(out.apply.skills, [
+      { kind: "skip", name: "caveman", reason: "forked — guarded", conflict: true },
+    ]);
   } finally {
     sb.cleanup();
   }
