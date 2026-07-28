@@ -2,6 +2,9 @@ node_modules/
 dist/
 *.tsbuildinfo
 
+# agent worktrees — checkouts of this same repo, never content of it
+.claude/worktrees/
+
 # per-machine, never committed (overlay LOCAL + per-machine) → wiki/overlay-and-secrets.md
 machine.local.json
 

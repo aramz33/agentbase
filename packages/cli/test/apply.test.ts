@@ -1,18 +1,28 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync, realpathSync } from "node:fs";
+import {
+  existsSync,
+  readFileSync,
+  writeFileSync,
+  mkdirSync,
+  statSync,
+  realpathSync,
+  symlinkSync,
+} from "node:fs";
 import { join } from "node:path";
 import { git, ExitCode } from "@agentbase/core";
 import { init } from "../src/commands/init.js";
 import { push } from "../src/commands/push.js";
 import { apply } from "../src/commands/apply.js";
-import { sandbox, seedStore, secondHome, quiet , noPackages, pkgRecorder } from "./helpers.js";
-
-/** Collects the command's stdout lines so a plan can be asserted on. */
-function recorder(): { lines: string[]; log: (s: string) => void } {
-  const lines: string[] = [];
-  return { lines, log: (s: string) => lines.push(s) };
-}
+import {
+  sandbox,
+  seedStore,
+  secondHome,
+  quiet,
+  recorder,
+  noPackages,
+  pkgRecorder,
+} from "./helpers.js";
 
 /** Device A: seed, init, push. Then switch to a fresh device B pointed at the same remote. */
 async function pushedFromA(sb: ReturnType<typeof sandbox>): Promise<string> {
@@ -126,6 +136,78 @@ test("a diverged remote halts the apply instead of writing a stale lock", async 
     process.env.HOME = b;
     assert.equal(await apply({}, quiet, noPackages), ExitCode.Conflict);
     assert.equal(existsSync(join(b, ".agents", "skills", "caveman")), false);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// seedStore has always shipped a skill carrying a nested repo, but nothing had ever driven one
+// into the state where apply wants to WRITE it — and that is the only state where the swap
+// would destroy the repo, so it is the only state where the skip means anything.
+test("a skill that grew a nested git repo is skipped, not overwritten", async () => {
+  const sb = sandbox();
+  try {
+    const b = await pushedFromA(sb);
+    const humanizer = join(b, ".agents", "skills", "humanizer");
+    await apply({}, quiet, noPackages);
+
+    // `.git` is excluded from the fingerprint, so adding one leaves the pristine verdict intact
+    mkdirSync(join(humanizer, ".git"), { recursive: true });
+    writeFileSync(join(humanizer, ".git", "config"), "[core]\n");
+
+    process.env.HOME = sb.home;
+    writeFileSync(join(sb.home, ".agents", "skills", "humanizer", "SKILL.md"), "# updated on A\n");
+    await push(quiet);
+
+    process.env.HOME = b;
+    const r = recorder();
+    assert.equal(await apply({}, r.log, noPackages), ExitCode.Drift);
+
+    assert.ok(
+      r.lines.some((l) => l.includes("humanizer") && l.includes("nested git")),
+      r.lines.join("\n"),
+    );
+    assert.equal(readFileSync(join(humanizer, "SKILL.md"), "utf8"), "# humanizer\n");
+    assert.ok(existsSync(join(humanizer, ".git", "config")), "the nested repo must still be there");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// The link layer's two refusals are unit-tested on their own, but nothing proved they reach the
+// exit code. Silently exiting 0 here would tell a script the machine converged when two of its
+// skills are not actually linked.
+test("a link apply refuses to take over is reported and exits 1", async () => {
+  const sb = sandbox();
+  try {
+    const b = await pushedFromA(sb);
+    const claudeSkills = join(b, ".claude", "skills");
+    mkdirSync(claudeSkills, { recursive: true });
+
+    // someone else's link: points at neither store, so it is not ours to repoint
+    const foreign = join(b, "elsewhere", "caveman");
+    mkdirSync(foreign, { recursive: true });
+    writeFileSync(join(foreign, "SKILL.md"), "# lives in a vault\n");
+    symlinkSync(foreign, join(claudeSkills, "caveman"));
+
+    // a real directory whose bytes differ from the store copy
+    mkdirSync(join(claudeSkills, "research-lookup"), { recursive: true });
+    writeFileSync(join(claudeSkills, "research-lookup", "SKILL.md"), "# my own copy\n");
+
+    const r = recorder();
+    assert.equal(await apply({}, r.log, noPackages), ExitCode.Drift);
+
+    assert.ok(r.lines.some((l) => l.includes("caveman") && l.includes("foreign")), r.lines.join("\n"));
+    assert.ok(
+      r.lines.some((l) => l.includes("research-lookup") && l.includes("divergent")),
+      r.lines.join("\n"),
+    );
+    // and neither was taken over
+    assert.equal(realpathSync(join(claudeSkills, "caveman")), realpathSync(foreign));
+    assert.equal(
+      readFileSync(join(claudeSkills, "research-lookup", "SKILL.md"), "utf8"),
+      "# my own copy\n",
+    );
   } finally {
     sb.cleanup();
   }

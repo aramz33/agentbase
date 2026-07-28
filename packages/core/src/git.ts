@@ -121,6 +121,56 @@ export async function pullRebase(dir: string): Promise<GitResult> {
   return git(dir, "pull", "--rebase", "origin", await currentBranch(dir));
 }
 
+/** True when the worktree matches HEAD: nothing staged, nothing modified, nothing untracked. */
+export async function isClean(dir: string): Promise<boolean> {
+  const r = await git(dir, "status", "--porcelain");
+  return r.code === 0 && r.stdout.trim() === "";
+}
+
+/**
+ * Drop the working tree back to HEAD: restore what was overwritten, remove what was added.
+ * One owner for the rollback both secret gates need — `push` and `sync` block on the same
+ * scan, so they must undo the same way.
+ *
+ * `reset --hard`, not `checkout -- .`: checkout copies the INDEX over the worktree, so it
+ * restores a staged write instead of undoing it, and refuses outright on unmerged paths.
+ * HEAD is the state a caller undoing its own write means.
+ *
+ * `clean` without `-x` on purpose — `machine.local.json` is ignored and per-machine, and
+ * blowing it away to undo a blocked write would be a second bug.
+ *
+ * The verdict comes from the tree, not from two exit codes: a caller that reports "rolled
+ * back" is claiming the tree is clean, so that is the question worth asking.
+ */
+export async function revertToHead(dir: string): Promise<boolean> {
+  await git(dir, "reset", "--hard", "HEAD");
+  await git(dir, "clean", "-fdq");
+  return isClean(dir);
+}
+
+/**
+ * Undo a `pull --rebase` that stopped: end the rebase, then put the branch back on the tip
+ * the fetch just brought in.
+ *
+ * Aborting alone is not enough. Both halts `pull --ff-only` performs are equally fatal to the
+ * caller: an unmerged index, and a branch one commit ahead of origin — and that is the pull
+ * `sync` AND the SessionStart `apply` each open with. A clone left either way halts every
+ * later session, not just the run that made the mess.
+ *
+ * Dropping the local commit costs nothing: `push` rebuilds it from this machine's store on the
+ * next run, and everything else it carried came from origin in the first place.
+ *
+ * Exit codes are not consulted — "no rebase in progress" is a legitimate outcome when the pull
+ * failed before the rebase started. The tree's own verdict is the answer.
+ */
+export async function abandonRebase(dir: string): Promise<boolean> {
+  await git(dir, "rebase", "--abort");
+  // after the abort, never before: mid-rebase HEAD is detached and names no branch
+  const branch = await currentBranch(dir);
+  await git(dir, "reset", "--hard", `origin/${branch}`);
+  return isClean(dir);
+}
+
 /**
  * The apply-side pull. `--ff-only` is the halt condition, not a preference: a diverged remote
  * means two machines wrote, and resolving that is interactive work (`agentbase sync`), never
