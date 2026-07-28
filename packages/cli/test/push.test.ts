@@ -5,16 +5,20 @@ import { join } from "node:path";
 import { ExitCode, mutex } from "@agentbase/core";
 import { init } from "../src/commands/init.js";
 import { push } from "../src/commands/push.js";
+import { sync } from "../src/commands/sync.js";
 import {
   sandbox,
   seedStore,
+  answers,
   remoteFiles,
+  remoteFile,
   remoteMode,
   remoteCommitCount,
   commitToRemote,
   rejectPushes,
   captureStderr,
   envRepo,
+  worktreeStatus,
   LIVE_TOKEN,
   quiet,
 } from "./helpers.js";
@@ -220,6 +224,11 @@ test("a remote that refuses every push gives up on the retry budget", async () =
 
 // The loop's other exit: the remote genuinely moved, and onto bytes this machine also changed.
 // Rebasing that is a decision, so push must hand it to `sync` rather than pick a side.
+//
+// The advice has to be followable, which is what the last two assertions are for. A rebase left
+// in progress leaves unmerged index entries, and a rebase merely aborted leaves the branch a
+// commit ahead of origin — `pull --ff-only` refuses both, and that is the pull `sync` AND the
+// SessionStart `apply` each open with. Either way the clone wedges every later run.
 test("a push onto an incompatibly moved remote stops and points at sync", async () => {
   const sb = sandbox();
   try {
@@ -238,6 +247,11 @@ test("a push onto an incompatibly moved remote stops and points at sync", async 
     }
     assert.match(err.lines(), /could not be rebased automatically/);
     assert.match(err.lines(), /agentbase sync/);
+
+    assert.equal(worktreeStatus(envRepo(sb.home)), "", "the clone must not be left mid-rebase");
+    // and the pointed-at command actually runs: `a` keeps this machine's bytes
+    assert.equal(await sync({}, quiet, answers("a")), ExitCode.Clean);
+    assert.equal(remoteFile(sb.remote, "skills/caveman/SKILL.md"), "# from here\n");
   } finally {
     sb.cleanup();
   }

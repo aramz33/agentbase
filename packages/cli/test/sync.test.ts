@@ -13,6 +13,7 @@ import {
   sandbox,
   seedStore,
   secondHome,
+  answers,
   remoteFiles,
   remoteFile,
   remoteCommitCount,
@@ -22,16 +23,6 @@ import {
   quiet,
   noPackages,
 } from "./helpers.js";
-
-/** Feeds the picker a fixed script; fails loudly if it asks more than it was told. */
-function answers(...script: string[]): (q: string) => Promise<string> {
-  const queue = [...script];
-  return async (q: string) => {
-    const next = queue.shift();
-    assert.notEqual(next, undefined, `picker asked an unscripted question: ${q}`);
-    return next as string;
-  };
-}
 
 const at = (path: string, iso: string): void => {
   const t = new Date(iso);

@@ -84,8 +84,15 @@ export async function push(log = console.log): Promise<number> {
       }
       const rebased = await git.pullRebase(cfg.repoPath);
       if (rebased.code !== 0) {
+        // Returning on the spot would leave the rebase standing, and `sync` — the very command
+        // named below — opens with `pull --ff-only`, which refuses an unmerged index. So does
+        // `apply`, on the SessionStart hook path, so the wedge outlives this run.
+        const cleared = await git.abandonRebase(cfg.repoPath);
         process.stderr.write(
           `push conflict could not be rebased automatically:\n${rebased.stderr.trim()}\n\n` +
+            (cleared
+              ? "the env repo was rolled back to origin — your own files were not touched.\n"
+              : "WARNING: the env repo could not be rolled back — later runs will halt until it is clean.\n") +
             `resolve interactively: agentbase sync\n`,
         );
         return ExitCode.Conflict;

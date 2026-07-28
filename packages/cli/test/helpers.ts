@@ -1,6 +1,7 @@
 // Sandbox harness: a throwaway $HOME + a local bare remote. No network, no GitHub.
-import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, chmodSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 
@@ -173,15 +174,42 @@ export function commitToRemote(remote: string, path: string, content: string): v
   rmSync(work, { recursive: true, force: true });
 }
 
+/** Feeds a picker a fixed script; fails loudly if it asks more than it was told. */
+export function answers(...script: string[]): (q: string) => Promise<string> {
+  const queue = [...script];
+  return async (q: string) => {
+    const next = queue.shift();
+    assert.notEqual(next, undefined, `picker asked an unscripted question: ${q}`);
+    return next as string;
+  };
+}
+
+const PUSH_ATTEMPTS = "push-attempts";
+
 /**
  * Make the bare remote reject every push while leaving fetch intact — a remote that refuses
  * without diverging, which is what drives the retry loop past its first attempt.
+ *
+ * The hook also appends a byte per invocation. Asserting the message ("after 3 attempts")
+ * would only pin the constant the message interpolates: a loop that broke after one pass
+ * prints the same line, and line coverage cannot tell the difference either, because every
+ * iteration runs the same lines. The count is the only witness of the iteration.
  */
 export function rejectPushes(remote: string): void {
   const hook = join(remote, "hooks", "pre-receive");
   mkdirSync(dirname(hook), { recursive: true });
-  writeFileSync(hook, "#!/bin/sh\necho 'rejected by test hook' >&2\nexit 1\n");
+  writeFileSync(
+    hook,
+    `#!/bin/sh\nprintf x >> ${JSON.stringify(join(remote, PUSH_ATTEMPTS))}\n` +
+      `echo 'rejected by test hook' >&2\nexit 1\n`,
+  );
   chmodSync(hook, 0o755);
+}
+
+/** How many pushes the remote has received since `rejectPushes` was installed. */
+export function pushAttempts(remote: string): number {
+  const counter = join(remote, PUSH_ATTEMPTS);
+  return existsSync(counter) ? readFileSync(counter, "utf8").length : 0;
 }
 
 /** Capture what a command wrote to stderr; restores the real stream on the returned call. */
