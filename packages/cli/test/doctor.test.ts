@@ -261,9 +261,43 @@ test("a real directory where a link belongs is reported and left untouched", asy
 
     const r = recorder();
     assert.equal(doctor({}, r.log), ExitCode.Drift);
-    assert.match(check(r.lines, "symlinks"), /1 copy that diverged from the store/);
+    const line = check(r.lines, "symlinks");
+    assert.match(line, /1 copy that diverged from the store/);
+    // a diverged copy is the one finding Claude Code CAN see — the stakes are not its
+    assert.doesNotMatch(line, /cannot see those bytes/);
     // diagnosis only — `--fix` is out of scope, so nothing may be rewritten
     assert.equal(readFileSync(join(shadow, "SKILL.md"), "utf8"), "# the copy that diverged\n");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("the tally counts in prose and pins the stakes to the count they are true of", async () => {
+  // "3 copy that diverged from the store — Claude Code cannot see those bytes" said two wrong
+  // things at once: the clause was appended after the whole tally, and a diverged copy is
+  // precisely what Claude Code CAN see. Ordering here is alphabetical, so `missing` lands
+  // mid-line and the clause cannot be mistaken for a trailing one.
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    link(sb.home, "research-lookup"); // linked — no finding
+    for (const name of ["humanizer", "zz-shadow"]) {
+      mkdirSync(join(sb.home, ".agents", "skills", name), { recursive: true });
+      writeFileSync(join(sb.home, ".agents", "skills", name, "SKILL.md"), "# store copy\n");
+      const shadow = join(sb.home, ".claude", "skills", name);
+      mkdirSync(shadow, { recursive: true });
+      writeFileSync(join(shadow, "SKILL.md"), "# diverged\n");
+    }
+    // `caveman` gets no entry at all — the one finding the stakes clause belongs to
+
+    const r = recorder();
+    assert.equal(doctor({}, r.log), ExitCode.Drift);
+    assert.match(
+      check(r.lines, "symlinks"),
+      /1 not linked — Claude Code cannot see those bytes · 2 copies that diverged from the store/,
+    );
+    // each item line is one thing, so item labels stay singular
+    assert.ok(r.lines.some((l) => l === "    humanizer  (copy that diverged from the store)"), r.text);
   } finally {
     sb.cleanup();
   }

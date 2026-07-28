@@ -112,7 +112,7 @@ function symlinks(paths: ReturnType<typeof resolveStorePaths>): Check {
   const fromPlugins = store.readPluginSkillNames(paths);
   const names = [...new Set([...storeNames, ...store.readClaudeSkillNames(paths)])].sort();
 
-  const found: Array<[LinkState, string]> = [];
+  const found: Array<[Reported, string]> = [];
   let covered = 0;
   for (const name of names) {
     // `learned/` and friends are per-machine by design — agentbase never syncs them, so how
@@ -145,28 +145,37 @@ function symlinks(paths: ReturnType<typeof resolveStorePaths>): Check {
   if (found.length === 0) {
     return { name: "symlinks", verdict: "ok", detail: `every store skill is linked${note}`, items: [] };
   }
-  const counts = new Map<LinkState, number>();
+  const counts = new Map<Reported, number>();
   for (const [state] of found) counts.set(state, (counts.get(state) ?? 0) + 1);
-  // The stakes belong on the summary, once. Repeating them down 24 item lines is noise, and
-  // the real store produces exactly that many.
-  const stakes = counts.has("missing") ? " — Claude Code cannot see those bytes" : "";
+  const tally = [...counts].map(([state, n]) => {
+    // On the count it is true of, and once — a diverged copy is exactly what Claude Code CAN
+    // see, and repeating the clause down 24 item lines is noise the real store would produce.
+    const stakes = state === "missing" ? " — Claude Code cannot see those bytes" : "";
+    return `${n} ${LABEL[state][n === 1 ? 0 : 1]}${stakes}`;
+  });
   return {
     name: "symlinks",
     verdict: "warn",
-    detail: [...counts].map(([state, n]) => `${n} ${LABEL[state]}`).join(" · ") + stakes + note,
-    items: found.map(([state, name]) => ({ name, state: LABEL[state] })),
+    detail: tally.join(" · ") + note,
+    // one item is one thing, so the item line always takes the singular
+    items: found.map(([state, name]) => ({ name, state: LABEL[state][0] })),
   };
 }
 
-/** Terse: every label is printed once per finding AND once in the summary tally. */
-const LABEL: Record<LinkState, string> = {
-  ok: "linked",
-  missing: "not linked",
-  dangling: "dangling link",
-  stale: "link points at the wrong skill",
-  foreign: "owned by something else",
-  divergent: "copy that diverged from the store",
-  copy: "copy where a link belongs",
+/** `ok` never reaches a label — it is the state the loop above skips. */
+type Reported = Exclude<LinkState, "ok">;
+
+/**
+ * Terse: every label is printed once per finding AND once in the summary tally — which reads
+ * as prose, and "2 copy that diverged" is not prose.
+ */
+const LABEL: Record<Reported, readonly [one: string, many: string]> = {
+  missing: ["not linked", "not linked"],
+  dangling: ["dangling link", "dangling links"],
+  stale: ["link points at the wrong skill", "links point at the wrong skill"],
+  foreign: ["owned by something else", "owned by something else"],
+  divergent: ["copy that diverged from the store", "copies that diverged from the store"],
+  copy: ["copy where a link belongs", "copies where a link belongs"],
 };
 
 /**
