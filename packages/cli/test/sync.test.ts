@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ExitCode } from "@agentbase/core";
+import { ExitCode, store } from "@agentbase/core";
 import { init } from "../src/commands/init.js";
 import { push } from "../src/commands/push.js";
 import { apply } from "../src/commands/apply.js";
@@ -283,6 +283,53 @@ test("a secret blocks the sync with exit 3 and leaves the env repo as it found i
       worktreeStatus(envRepo(b)),
       "",
       "a blocked sync must revert its own write, or it wedges every later run",
+    );
+  } finally {
+    sb.cleanup();
+  }
+});
+
+/**
+ * The rollback undoes the REPO write. It cannot undo the swaps — those bytes are already on
+ * this machine — and the baseline that describes them is written by the very call the early
+ * return skipped. A baseline naming bytes that are no longer on disk is the definition of
+ * `forked`: apply guards the skill and refuses it from then on, while the run that caused it
+ * reported "nothing was committed".
+ */
+test("a blocked sync keeps the baselines for the swaps it already made", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+
+    // B installs A's caveman (baseline = v1), then hand-edits it → forked, so it reaches sync
+    const b = secondHome(sb);
+    await init({ repo: sb.remote }, quiet);
+    await apply({}, quiet, noPackages);
+    writeFileSync(join(b, ".agents", "skills", "caveman", "SKILL.md"), "# B's edit\n");
+
+    // A moves the bytes on, so "take theirs" lands something B's baseline does not name
+    process.env.HOME = sb.home;
+    writeFileSync(join(sb.home, ".agents", "skills", "caveman", "SKILL.md"), "# A v2\n");
+    await push(quiet);
+    process.env.HOME = b;
+
+    mkdirSync(join(b, ".agents", "skills", "leaky"), { recursive: true });
+    writeFileSync(join(b, ".agents", "skills", "leaky", "SKILL.md"), `token: ${LIVE_TOKEN}\n`);
+
+    // take theirs on the conflict, then publish — which is what trips the gate
+    assert.equal(await sync({}, quiet, answers("b", "y")), ExitCode.SecretBlocked);
+
+    const disk = join(b, ".agents", "skills", "caveman");
+    assert.equal(readFileSync(join(disk, "SKILL.md"), "utf8"), "# A v2\n", "the swap stands");
+    const applied = JSON.parse(
+      readFileSync(join(b, ".agentbase", "result-manifest.json"), "utf8"),
+    ) as { lastApplied: Record<string, string> };
+    assert.equal(
+      applied.lastApplied.caveman,
+      store.hashSkillDir(disk),
+      "a baseline that does not describe the bytes on disk reads as a fork from then on",
     );
   } finally {
     sb.cleanup();

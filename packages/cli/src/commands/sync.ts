@@ -135,6 +135,11 @@ export async function sync(opts: SyncOptions = {}, log = console.log, ask?: Ask)
           // push on a skill the user did not just touch. Nothing else writes this repo before
           // the gate, so HEAD is exactly the pre-write state.
           const reverted = await git.revertToHead(cfg.repoPath);
+          // The swaps above are not rolled back and must not be: those bytes are on disk, and
+          // the baseline describing them is written here. Skipping it would leave a baseline
+          // naming bytes that are gone — which reads as `forked`, so apply guards the skill
+          // and refuses it from then on, over a run that reported committing nothing.
+          manifest.write(paths, { ...next, appliedAt: new Date().toISOString() });
           process.stderr.write(
             `BLOCKED — ${hits.length} possible secret(s) in the staged tree:\n` +
               `${secretScan.format(hits)}\n\nnothing was committed. ` +
