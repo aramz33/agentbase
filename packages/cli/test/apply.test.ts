@@ -14,13 +14,15 @@ import { git, ExitCode } from "@agentbase/core";
 import { init } from "../src/commands/init.js";
 import { push } from "../src/commands/push.js";
 import { apply } from "../src/commands/apply.js";
-import { sandbox, seedStore, secondHome, quiet , noPackages, pkgRecorder } from "./helpers.js";
-
-/** Collects the command's stdout lines so a plan can be asserted on. */
-function recorder(): { lines: string[]; log: (s: string) => void } {
-  const lines: string[] = [];
-  return { lines, log: (s: string) => lines.push(s) };
-}
+import {
+  sandbox,
+  seedStore,
+  secondHome,
+  quiet,
+  recorder,
+  noPackages,
+  pkgRecorder,
+} from "./helpers.js";
 
 /** Device A: seed, init, push. Then switch to a fresh device B pointed at the same remote. */
 async function pushedFromA(sb: ReturnType<typeof sandbox>): Promise<string> {

@@ -230,6 +230,12 @@ export function captureStderr(): { lines: () => string; restore: () => void } {
 
 export const quiet = (): void => {};
 
+/** Collects the command's stdout lines so a plan can be asserted on. */
+export function recorder(): { lines: string[]; log: (s: string) => void } {
+  const lines: string[] = [];
+  return { lines, log: (s: string) => lines.push(s) };
+}
+
 /**
  * Package-runner stub. Tests must never shell out to the real `claude` CLI: the sandbox only
  * redirects HOME for agentbase's own path resolution, so a child process would install

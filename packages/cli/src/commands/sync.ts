@@ -82,11 +82,29 @@ export async function sync(opts: SyncOptions = {}, log = console.log, ask?: Ask)
       bucketOf: store.classifySkillDir,
     });
 
-    if (plan.conflicts.length === 0 && plan.publish.length === 0) {
-      log("sync    nothing to resolve");
-      return ExitCode.Clean;
+    const idle = plan.conflicts.length === 0 && plan.publish.length === 0;
+    log(
+      idle
+        ? "sync    nothing to resolve"
+        : `sync    ${plan.conflicts.length} conflict · ${plan.publish.length} here only`,
+    );
+
+    // sync builds its lock side with an empty plugin list, so plugins can only carry forward
+    // from what the repo already held: this machine's stay invisible until a push. Saying so
+    // is the whole fix — publishing them here would give the lock's plugin section a second
+    // writer, and `push` owns it.
+    //
+    // ponytail: a note, not a publish. If forgetting `push` keeps biting, publish them — the
+    // union merge tolerates two writers of the section; the reason not to is ownership.
+    const inLock = new Set(lock.plugins.map((p) => `${p.name}@${p.marketplace}`));
+    const unpublished = store
+      .readPlugins(paths)
+      .filter((p) => !inLock.has(`${p.name}@${p.marketplace}`)).length;
+    if (unpublished > 0) {
+      log(`note    ${unpublished} plugin(s) not in the lock — run: agentbase push`);
     }
-    log(`sync    ${plan.conflicts.length} conflict · ${plan.publish.length} here only`);
+
+    if (idle) return ExitCode.Clean;
 
     const rl = opts.newest || ask ? undefined : createInterface({ input: process.stdin, output: process.stdout });
     const prompt: Ask = ask ?? (async (q) => (rl ? (await rl.question(q)).trim() : ""));

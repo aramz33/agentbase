@@ -21,6 +21,7 @@ import {
   worktreeStatus,
   LIVE_TOKEN,
   quiet,
+  recorder,
   noPackages,
 } from "./helpers.js";
 
@@ -330,6 +331,46 @@ test("a blocked sync keeps the baselines for the swaps it already made", async (
       applied.lastApplied.caveman,
       store.hashSkillDir(disk),
       "a baseline that does not describe the bytes on disk reads as a fork from then on",
+    );
+  } finally {
+    sb.cleanup();
+  }
+});
+
+/**
+ * sync hands `lockfile.build` an empty plugin list and lets the union carry the section over
+ * from the repo — deliberately, because `push` owns that section and a second writer of it is
+ * exactly what "composes on apply's plan, never reclassifies" rules out. So the machine's own
+ * plugins stay unshared until a push happens, and until now nothing said so.
+ */
+test("sync names the plugins the lock does not carry instead of publishing them", async () => {
+  const sb = sandbox();
+  try {
+    const b = await divergedB(sb, true);
+    await apply({}, quiet, noPackages);
+    mkdirSync(join(b, ".claude", "plugins"), { recursive: true });
+    writeFileSync(
+      join(b, ".claude", "plugins", "installed_plugins.json"),
+      JSON.stringify({
+        version: 2,
+        plugins: {
+          "ponytail@official": [
+            { scope: "user", installPath: "/abs/p", version: "1", gitCommitSha: "abc1234" },
+          ],
+        },
+      }),
+    );
+
+    const r = recorder();
+    assert.equal(await sync({}, r.log, answers("a")), ExitCode.Clean);
+
+    assert.match(r.lines.join("\n"), /1 plugin\(s\) not in the lock/);
+    assert.match(r.lines.join("\n"), /agentbase push/);
+    // and it stayed a note: the lock's plugin section is still push's alone
+    const lock = JSON.parse(readFileSync(join(envRepo(b), "agentbase.lock.json"), "utf8"));
+    assert.deepEqual(
+      lock.plugins.map((p: { name: string }) => p.name),
+      ["context7"],
     );
   } finally {
     sb.cleanup();
