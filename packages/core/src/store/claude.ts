@@ -157,7 +157,12 @@ export function readPlugins(paths: StorePaths): InstalledPlugin[] {
  *
  * Directory presence is a proxy, not proof: whether Claude Code registers a skill also
  * depends on its `SKILL.md` frontmatter, which is the installer's contract to read, not ours.
- * `verification-loop` ships a frontmatter-less SKILL.md and is not surfaced. → doctor
+ * `verification-loop` ships a frontmatter-less SKILL.md and is not surfaced. Hence "likely
+ * covered" in the report, never "covered". → doctor
+ *
+ * ponytail: a plugin turned off in `~/.claude/settings.json` (`enabledPlugins: false`) keeps
+ * its `skills/` dir on disk and is credited here just the same — the second way this
+ * over-credits. Read that file when a real machine is bitten, not before.
  */
 export function readPluginSkillNames(paths: StorePaths): Set<string> {
   const names = new Set<string>();

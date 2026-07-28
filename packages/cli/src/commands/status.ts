@@ -49,11 +49,20 @@ export async function status(opts: StatusOptions = {}, log = console.log): Promi
   const baselines = manifest.baselines(paths);
   // Hashed once. The drift plan, the fork axis and the push-side diff all ask the same
   // question of the same bytes, and hashing a real store three times is 66MB of reads.
+  //
+  // ponytail: once is still every skill — 221 dirs, ~22MB, on a command whose whole point is
+  // being cheap enough to run any time. Fine by hand; the wrong bar the day a hook calls it.
   const diskHash = new Map(state.skills.map((s) => [s.name, store.hashSkillDir(s.dir)]));
 
   // 1. drift, device <- repo: literally the plan `apply` would execute. Keyed on bytes and
   //    never on ~/.claude link state — 32 store skills carry no link on the real machine, and
   //    counting those as drift would report a permanent, unfixable 32. → apply-plan.ts
+  //
+  // ponytail: this loop and apply's are two hand-written readings of the same destination, and
+  // they ALREADY disagree — apply asks `existsSync`, this asks `store.readSkills`, which
+  // filters on `isDirectory()` and so answers false for a symlinked store entry. Latent only
+  // because the store holds none today. The fix is one `readDestination` in core, and it wants
+  // its own pass rather than a drive-by here. → apply.ts step 2
   const dest = new Map<string, DestinationSkill>();
   for (const ref of lock.skills) {
     const hash = diskHash.get(ref.name);
@@ -106,6 +115,8 @@ export async function status(opts: StatusOptions = {}, log = console.log): Promi
     outgoing.skills.added.length +
     outgoing.plugins.added.length +
     outgoing.marketplaces.added.length;
+  // ponytail: `?? 0` reads an unknown divergence as clean, the same shape of claim `doctor`'s
+  // `healthy` just stopped making. Needs a tri-state verdict here too, which is a spec call.
   const clean =
     ops.length === 0 &&
     pluginOps.length === 0 &&

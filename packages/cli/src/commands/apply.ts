@@ -66,7 +66,9 @@ export async function apply(
     }
     const lock = lockfile.parse(raw);
 
-    // 2. read the destination once, then plan purely
+    // 2. read the destination once, then plan purely.
+    //    ponytail: `status` builds this same map its own way and already differs on a
+    //    symlinked store entry. → status.ts
     const baselines = manifest.baselines(paths);
     const dest = new Map<string, DestinationSkill>();
     for (const ref of lock.skills) {
