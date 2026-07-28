@@ -72,6 +72,25 @@ export async function currentBranch(dir: string): Promise<string> {
 }
 
 /**
+ * Divergence from `origin/<branch>` — `status`'s pending axis.
+ *
+ * Local-only on purpose: it reads the remote-tracking ref left by the last fetch/push and
+ * never goes to the network. `status` must answer offline and inside a hook, and a fetch here
+ * would make a read-only command the slowest one in the surface. `undefined` when there is no
+ * tracking ref — the honest answer is "unknown", never 0.
+ */
+export async function aheadBehind(
+  dir: string,
+): Promise<{ ahead: number; behind: number } | undefined> {
+  const branch = await currentBranch(dir);
+  const r = await git(dir, "rev-list", "--left-right", "--count", `HEAD...origin/${branch}`);
+  if (r.code !== 0) return undefined;
+  const n = r.stdout.trim().split(/\s+/).map(Number);
+  if (n.length !== 2 || n.some((v) => !Number.isFinite(v))) return undefined;
+  return { ahead: n[0] as number, behind: n[1] as number };
+}
+
+/**
  * Stage everything and record a commit, using git's plumbing. Returns false when the tree
  * is unchanged.
  *

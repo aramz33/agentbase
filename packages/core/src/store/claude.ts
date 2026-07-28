@@ -14,7 +14,7 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, isAbsolute } from "node:path";
 import type { StorePaths } from "./paths.js";
 import { hashFolder, isVolatile, type FileEntry } from "../fork-hashing.js";
 import type { Bucket } from "../overlay.js";
@@ -29,6 +29,28 @@ import type {
 function readJson(path: string): Record<string, unknown> | undefined {
   if (!existsSync(path)) return undefined;
   return JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+}
+
+/**
+ * Same read, but half-written JSON yields `undefined` instead of throwing.
+ *
+ * Only for the files `doctor` reports on: a truncated `installed_plugins.json` is precisely
+ * the state you run `doctor` in, and one degraded check beats a dead command. The skill-lock
+ * and `.claude.json` reads deliberately keep throwing — `lockfile.build` maps an entry-less
+ * skill to `authored` and drops its sourceUrl, so a silent {} there would make `push` commit
+ * a lock that erases every skill's provenance, and the MCP deny-gate would open on {}.
+ */
+function readJsonTolerant(path: string): Record<string, unknown> | undefined {
+  try {
+    return readJson(path);
+  } catch {
+    return undefined;
+  }
+}
+
+/** A stray FILE where a skill dir belongs — `readdir` answers ENOTDIR, so nothing may walk it. */
+function isFile(path: string): boolean {
+  return statSync(path, { throwIfNoEntry: false })?.isFile() === true;
 }
 
 /** Enumerate skill dirs and join `.skill-lock.json`; dirs with no entry = the untracked ones. */
@@ -107,7 +129,7 @@ export function skillModifiedAt(dir: string): string | undefined {
 
 /** Flatten `name@marketplace` → one instance (prefer user scope). */
 export function readPlugins(paths: StorePaths): InstalledPlugin[] {
-  const data = readJson(paths.installedPlugins);
+  const data = readJsonTolerant(paths.installedPlugins);
   const plugins = (data?.plugins ?? {}) as Record<string, Array<Record<string, unknown>>>;
   const out: InstalledPlugin[] = [];
   for (const [key, instances] of Object.entries(plugins)) {
@@ -128,8 +150,37 @@ export function readPlugins(paths: StorePaths): InstalledPlugin[] {
   );
 }
 
+/**
+ * Skill names an installed plugin already surfaces (Claude Code namespaces them
+ * `<plugin>:<name>`). A store skill with no `~/.claude/skills` entry is therefore not
+ * automatically invisible — on the real store 8 of the 32 unlinked dirs arrive this way.
+ *
+ * Directory presence is a proxy, not proof: whether Claude Code registers a skill also
+ * depends on its `SKILL.md` frontmatter, which is the installer's contract to read, not ours.
+ * `verification-loop` ships a frontmatter-less SKILL.md and is not surfaced. Hence "likely
+ * covered" in the report, never "covered". → doctor
+ *
+ * ponytail: a plugin turned off in `~/.claude/settings.json` (`enabledPlugins: false`) keeps
+ * its `skills/` dir on disk and is credited here just the same — the second way this
+ * over-credits. Read that file when a real machine is bitten, not before.
+ */
+export function readPluginSkillNames(paths: StorePaths): Set<string> {
+  const names = new Set<string>();
+  for (const p of readPlugins(paths)) {
+    // An entry with no installPath yields `join("", "skills")` = "skills", which resolves
+    // against process.cwd() — the verdict would depend on where the command was run from.
+    if (!isAbsolute(p.installPath)) continue;
+    const dir = join(p.installPath, "skills");
+    if (!existsSync(dir)) continue;
+    for (const d of readdirSync(dir, { withFileTypes: true })) {
+      if (d.isDirectory() && !d.name.startsWith(".")) names.add(d.name);
+    }
+  }
+  return names;
+}
+
 export function readMarketplaces(paths: StorePaths): Marketplace[] {
-  const data = readJson(paths.knownMarketplaces);
+  const data = readJsonTolerant(paths.knownMarketplaces);
   if (!data) return [];
   return Object.entries(data as Record<string, { source?: Record<string, string>; installLocation?: string }>)
     .map(([name, m]) => {
@@ -143,6 +194,30 @@ export function readMarketplaces(paths: StorePaths): Marketplace[] {
       };
     })
     .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
+ * Names under `~/.claude/skills` — the link layer, not the store.
+ *
+ * Symlinks are kept, not resolved-then-filtered: `readdir` reports them by lstat, so a
+ * DANGLING link still answers `isSymbolicLink()`, and that is precisely what `doctor` hunts.
+ * Plain files are dropped — a stray note in there is not a skill, and hashing it would throw.
+ */
+export function readClaudeSkillNames(paths: StorePaths): string[] {
+  if (!existsSync(paths.claudeSkills)) return [];
+  return readdirSync(paths.claudeSkills, { withFileTypes: true })
+    .filter((d) => (d.isDirectory() || d.isSymbolicLink()) && !d.name.startsWith("."))
+    .map((d) => d.name)
+    .sort();
+}
+
+/** Marketplace checkouts on disk. Orphans = these minus `known_marketplaces.json`. */
+export function readMarketplaceDirs(paths: StorePaths): string[] {
+  if (!existsSync(paths.marketplacesDir)) return [];
+  return readdirSync(paths.marketplacesDir, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && !d.name.startsWith("."))
+    .map((d) => d.name)
+    .sort();
 }
 
 export function readState(paths: StorePaths): StoreState {
@@ -204,6 +279,63 @@ function resolve(path: string): string | undefined {
   }
 }
 
+/** What `~/.claude/skills/<name>` currently is, relative to its store twin. */
+export type LinkState =
+  /** already resolves to the store copy. */
+  | "ok"
+  /** no entry at all — on the real store, 32 skills. */
+  | "missing"
+  /** a symlink resolving to nothing. */
+  | "dangling"
+  /** a symlink into a store we manage, but not at this skill. */
+  | "stale"
+  /**
+   * Not ours to touch: a symlink somewhere else entirely (`candidature`, into an Obsidian
+   * vault), or a plain file squatting the name.
+   */
+  | "foreign"
+  /** a real directory whose bytes differ from the store copy. */
+  | "divergent"
+  /** a real directory whose bytes match — a copy where a link belongs. */
+  | "copy";
+
+/**
+ * Read-only classifier — the single comparison both `ensureSymlink` and `doctor` ask.
+ *
+ * Compared by realpath, not by readlink string: a relative link, or /tmp vs /private/tmp,
+ * resolves to the same inode while comparing unequal, and would be replaced for nothing.
+ */
+export function inspectLink(name: string, paths: StorePaths): LinkState {
+  const link = join(paths.claudeSkills, name);
+  const target = join(paths.agentsSkills, name);
+
+  let st;
+  try {
+    st = lstatSync(link);
+  } catch {
+    return "missing";
+  }
+
+  if (!st.isSymbolicLink()) {
+    // Neither side may be walked blind. `doctor` is what you run when the config is broken,
+    // so a stray file at either path has to become a verdict, not an ENOTDIR stack.
+    if (!st.isDirectory()) return "foreign";
+    if (isFile(target)) return "divergent";
+    return hashSkillDir(link) === hashSkillDir(target) ? "copy" : "divergent";
+  }
+
+  const dest = resolve(link);
+  if (dest === undefined) return "dangling";
+  const realTarget = resolve(target);
+  if (realTarget !== undefined && dest === realTarget) return "ok";
+
+  // Ours to fix only if it already points inside a store we manage.
+  const stores = [resolve(paths.agentsSkills), resolve(paths.claudeSkills)].filter(
+    (s): s is string => s !== undefined,
+  );
+  return stores.some((root) => dest.startsWith(root + "/")) ? "stale" : "foreign";
+}
+
 /**
  * Point ~/.claude/skills/<name> at ~/.agents/skills/<name> — but never at the cost of
  * something we do not own.
@@ -214,38 +346,21 @@ function resolve(path: string): string | undefined {
  * Obsidian vault — silently repointed. Neither is apply's call to make; a divergent copy is a
  * messy config, and cleanup belongs to `doctor`, deliberately. → LOG 2026-07-27
  *
- * Compared by realpath, not by readlink string: a relative link, or /tmp vs /private/tmp,
- * resolves to the same inode while comparing unequal, and would be replaced for nothing.
+ * `dangling` collapses into `skipped-foreign` rather than being repaired: apply only reaches
+ * here for a skill it has just written, so the target exists — a broken link sitting at that
+ * name is someone else's artifact. `doctor` reads `inspectLink` and reports the two apart.
  */
 export function ensureSymlink(name: string, paths: StorePaths): LinkResult {
   const link = join(paths.claudeSkills, name);
   const target = join(paths.agentsSkills, name);
   mkdirSync(paths.claudeSkills, { recursive: true });
 
-  let st;
-  try {
-    st = lstatSync(link);
-  } catch {
-    symlinkSync(target, link);
-    return "linked";
-  }
+  const state = inspectLink(name, paths);
+  if (state === "ok") return "already";
+  if (state === "divergent") return "skipped-divergent";
+  if (state === "foreign" || state === "dangling") return "skipped-foreign";
 
-  const realTarget = resolve(target);
-
-  if (st.isSymbolicLink()) {
-    const dest = resolve(link);
-    if (dest !== undefined && realTarget !== undefined && dest === realTarget) return "already";
-    // Ours to fix only if it already points inside a store we manage.
-    const stores = [resolve(paths.agentsSkills), resolve(paths.claudeSkills)].filter(
-      (s): s is string => s !== undefined,
-    );
-    const ours = dest !== undefined && stores.some((root) => dest.startsWith(root + "/"));
-    if (!ours) return "skipped-foreign";
-  } else if (hashSkillDir(link) !== hashSkillDir(target)) {
-    return "skipped-divergent";
-  }
-
-  rmSync(link, { recursive: true, force: true });
+  if (state !== "missing") rmSync(link, { recursive: true, force: true });
   symlinkSync(target, link);
   return "linked";
 }

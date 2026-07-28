@@ -10,9 +10,7 @@ program
   .description(
     "Mirror your Claude agent config across devices — skills, plugins, MCP, hooks.",
   )
-  .version(VERSION)
-  .option("--json", "machine-readable output")
-  .option("--verbose", "verbose logging");
+  .version(VERSION);
 
 registerCommands(program);
 

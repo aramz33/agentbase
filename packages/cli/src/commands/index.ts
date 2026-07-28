@@ -4,17 +4,21 @@ import { init } from "./init.js";
 import { push } from "./push.js";
 import { apply } from "./apply.js";
 import { sync } from "./sync.js";
+import { status } from "./status.js";
+import { doctor } from "./doctor.js";
 
-/** v1 command surface → wiki/cli-ux.md. Actions land in DAG order. */
+/**
+ * v1 command surface → wiki/cli-ux.md. Actions land in DAG order.
+ *
+ * `update` alone stays a stub: its spec was invalidated on 2026-07-27 (no pin exists for it
+ * to advance), and the re-spec — update SKILLS, not plugins — is deferred. Do not implement
+ * it from the old page. → wiki/cli-ux.md
+ */
 const V1_COMMANDS: ReadonlyArray<{
   name: string;
   desc: string;
   options?: ReadonlyArray<[flags: string, desc: string]>;
-}> = [
-  { name: "status", desc: "drift (device-vs-repo) + fork axis + pending/failed" },
-  { name: "doctor", desc: "health checks (frozen list)" },
-  { name: "update", desc: "advance pins deliberately" },
-];
+}> = [{ name: "update", desc: "advance pins deliberately" }];
 
 /** A held mutex is an expected outcome (another session is mid-run), not a crash. */
 async function run(fn: () => Promise<number>): Promise<void> {
@@ -32,6 +36,11 @@ async function run(fn: () => Promise<number>): Promise<void> {
 }
 
 export function registerCommands(program: Command): void {
+  // Global flags live here, beside the code that reads them → wiki/cli-ux.md. `--verbose` was
+  // declared here and read by nothing in either package: a flag that advertises an output
+  // mode the CLI does not have. Re-add it with the code that honours it.
+  program.option("--json", "machine-readable output");
+
   program
     .command("init")
     .description("manual bootstrap: create/clone repo, git auth, record machine state")
@@ -59,6 +68,22 @@ export function registerCommands(program: Command): void {
     .description("resolve what apply refused to decide — pick a side per conflicting skill")
     .option("--newest", "take the more recently modified side everywhere, prompt for nothing")
     .action((opts: { newest?: boolean }) => run(() => sync({ newest: opts.newest })));
+
+  // `--json` is read off the PROGRAM, not redeclared here. Commander resolves a flag against
+  // the parent first, so a subcommand copy is silently shadowed and never fires — while the
+  // parent's own declaration already matches in either position (`--json status` / `status
+  // --json`). One declaration, which is what wiki/cli-ux.md calls it: a global flag.
+  const json = (): boolean => program.opts().json === true;
+
+  program
+    .command("status")
+    .description("drift (device-vs-repo) + fork axis + pending/failed")
+    .action(() => run(() => status({ json: json() })));
+
+  program
+    .command("doctor")
+    .description("health checks (frozen list); read-only — no --fix")
+    .action(() => run(async () => doctor({ json: json() })));
 
   for (const spec of V1_COMMANDS) {
     const cmd = program.command(spec.name).description(spec.desc);
