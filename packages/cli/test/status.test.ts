@@ -214,6 +214,32 @@ test("a stale clone is pending on its own, and only after something fetched", as
   }
 });
 
+test("a clone with no origin ref says so — it does not read as even", async () => {
+  // The other half of the retraction in this file's header. `behind` cannot make a stale clone
+  // visible, because a clone that never fetched has no ref to count against — and the honest
+  // rendering of that is a named unknown, in both outputs. → git.aheadBehind
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+    await git.git(join(sb.home, ".agentbase", "env"), "update-ref", "-d", "refs/remotes/origin/main");
+
+    const r = recorder();
+    await status({}, r.log);
+    assert.match(r.text, /no origin ref — never fetched/);
+    assert.doesNotMatch(r.text, /even with origin/);
+
+    const j = recorder();
+    await status({ json: true }, j.log);
+    const out = JSON.parse(j.text) as { repo: { ahead: number | null; behind: number | null } };
+    assert.equal(out.repo.ahead, null);
+    assert.equal(out.repo.behind, null);
+  } finally {
+    sb.cleanup();
+  }
+});
+
 test("--json survives the commander wiring, in either position", async () => {
   // It did not, once: `--json` was declared a second time on the subcommand, and commander
   // resolves a flag against the parent first — so the copy never fired and `status --json`

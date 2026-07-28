@@ -2,8 +2,11 @@
 // skills the fork-guard is holding, and what the last run left behind. → wiki/features/status.md
 //
 // Never pulls and never takes the mutex. A diagnostic that blocks — or that fails outright
-// because another session is mid-push — is worse than a marginally stale read; `behind` is
-// reported instead so a stale clone is visible rather than silent.
+// because another session is mid-push — is worse than a marginally stale read.
+//
+// That trade is NOT bought back by `behind`: with no fetch there is no ref to count against,
+// so a never-fetched clone reads 0 and a stale one is invisible either way. What the report
+// owes the reader is the caveat, not a number it cannot stand behind. → renderDivergence
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
