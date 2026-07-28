@@ -57,9 +57,10 @@ export async function status(opts: StatusOptions = {}, log = console.log): Promi
   //    Keyed on bytes and never on ~/.claude link state — 32 store skills carry no link on the
   //    real machine, and counting those as drift would report a permanent, unfixable 32.
   //    → apply-plan.ts
+  const dest = store.readDestination(paths, lock.skills, baselines, diskHash);
   const ops = applyPlan.computePlan({
     refs: lock.skills,
-    dest: store.readDestination(paths, lock.skills, baselines, diskHash),
+    dest,
     repoSkills: new Set(repo.listSkills(cfg.repoPath)),
   });
   const pluginOps = applyPlan.computePluginPlan({
@@ -72,6 +73,11 @@ export async function status(opts: StatusOptions = {}, log = console.log): Promi
   // 2. drift, device -> repo: what a push from here would add. `diff(repo, local)` reads
   //    `added` as "on this machine, not in the repo"; `removed`/`changed` are the same facts
   //    the plan above already states, so only `added` is reported.
+  //
+  //    This axis reads `readSkills`, NOT `readDestination`, and that is not the divergence
+  //    readDestination exists to end: the question here is what `push` would carry, and `push`
+  //    enumerates the store the same way. Two different questions, two right readers — whether
+  //    the store enumeration should see a symlinked dir at all is `readSkills`' own call.
   const shared = overlay.selectShared(state.skills, (s) => store.classifySkillDir(s.name));
   const local = lockfile.build(
     { ...state, skills: shared },
@@ -80,14 +86,15 @@ export async function status(opts: StatusOptions = {}, log = console.log): Promi
   const outgoing = lockfile.diff(lock, local);
 
   // 3. the fork axis — local bytes vs their declared origin, for everything the lock names
-  //    and this machine actually holds.
+  //    and this machine actually holds. Same destination as the plan, deliberately: a skill the
+  //    planner is about to install cannot be one the fork axis silently omits.
   const fork: Record<SkillState, string[]> = {
     pristine: [], forked: [], collision: [], authored: [], "no-source": [],
   };
   for (const ref of lock.skills) {
-    const hash = diskHash.get(ref.name);
-    if (hash === undefined) continue;
-    fork[forkHashing.classify({ ref, diskHash: hash, lastAppliedHash: baselines[ref.name] })]
+    const d = dest.get(ref.name);
+    if (d?.diskHash === undefined) continue;
+    fork[forkHashing.classify({ ref, diskHash: d.diskHash, lastAppliedHash: d.lastAppliedHash })]
       .push(ref.name);
   }
 
