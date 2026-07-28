@@ -23,7 +23,7 @@ export async function confirmMachine(
   const rl = ask ? undefined : createInterface({ input: process.stdin, output: process.stdout });
   const prompt: Ask = ask ?? (async (q) => (await rl!.question(q)).trim());
   try {
-    return (await prompt(`  type this machine's name to confirm (${machineId}) > `)) === machineId;
+    return (await prompt(`  type the machine name to confirm (${machineId}):  `)) === machineId;
   } finally {
     rl?.close();
   }
