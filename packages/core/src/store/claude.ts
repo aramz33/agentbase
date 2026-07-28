@@ -31,6 +31,28 @@ function readJson(path: string): Record<string, unknown> | undefined {
   return JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
 }
 
+/**
+ * Same read, but half-written JSON yields `undefined` instead of throwing.
+ *
+ * Only for the files `doctor` reports on: a truncated `installed_plugins.json` is precisely
+ * the state you run `doctor` in, and one degraded check beats a dead command. The skill-lock
+ * and `.claude.json` reads deliberately keep throwing — `lockfile.build` maps an entry-less
+ * skill to `authored` and drops its sourceUrl, so a silent {} there would make `push` commit
+ * a lock that erases every skill's provenance, and the MCP deny-gate would open on {}.
+ */
+function readJsonTolerant(path: string): Record<string, unknown> | undefined {
+  try {
+    return readJson(path);
+  } catch {
+    return undefined;
+  }
+}
+
+/** A stray FILE where a skill dir belongs — `readdir` answers ENOTDIR, so nothing may walk it. */
+function isFile(path: string): boolean {
+  return statSync(path, { throwIfNoEntry: false })?.isFile() === true;
+}
+
 /** Enumerate skill dirs and join `.skill-lock.json`; dirs with no entry = the untracked ones. */
 export function readSkills(paths: StorePaths): SkillOnDisk[] {
   const lock = readJson(paths.skillLock);
@@ -107,7 +129,7 @@ export function skillModifiedAt(dir: string): string | undefined {
 
 /** Flatten `name@marketplace` → one instance (prefer user scope). */
 export function readPlugins(paths: StorePaths): InstalledPlugin[] {
-  const data = readJson(paths.installedPlugins);
+  const data = readJsonTolerant(paths.installedPlugins);
   const plugins = (data?.plugins ?? {}) as Record<string, Array<Record<string, unknown>>>;
   const out: InstalledPlugin[] = [];
   for (const [key, instances] of Object.entries(plugins)) {
@@ -150,7 +172,7 @@ export function readPluginSkillNames(paths: StorePaths): Set<string> {
 }
 
 export function readMarketplaces(paths: StorePaths): Marketplace[] {
-  const data = readJson(paths.knownMarketplaces);
+  const data = readJsonTolerant(paths.knownMarketplaces);
   if (!data) return [];
   return Object.entries(data as Record<string, { source?: Record<string, string>; installLocation?: string }>)
     .map(([name, m]) => {
@@ -259,7 +281,10 @@ export type LinkState =
   | "dangling"
   /** a symlink into a store we manage, but not at this skill. */
   | "stale"
-  /** a symlink somewhere else entirely — someone else owns it (`candidature`). */
+  /**
+   * Not ours to touch: a symlink somewhere else entirely (`candidature`, into an Obsidian
+   * vault), or a plain file squatting the name.
+   */
   | "foreign"
   /** a real directory whose bytes differ from the store copy. */
   | "divergent"
@@ -284,6 +309,10 @@ export function inspectLink(name: string, paths: StorePaths): LinkState {
   }
 
   if (!st.isSymbolicLink()) {
+    // Neither side may be walked blind. `doctor` is what you run when the config is broken,
+    // so a stray file at either path has to become a verdict, not an ENOTDIR stack.
+    if (!st.isDirectory()) return "foreign";
+    if (isFile(target)) return "divergent";
     return hashSkillDir(link) === hashSkillDir(target) ? "copy" : "divergent";
   }
 

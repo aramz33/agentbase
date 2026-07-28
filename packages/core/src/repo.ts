@@ -85,11 +85,21 @@ export interface Meta {
   missingSecrets: string[];
 }
 
+/**
+ * `undefined` covers absent, unreadable AND half-written. Its only reader is `doctor`'s
+ * secrets check, which already renders `undefined` as one honest `unknown` — a truncated
+ * meta.json is exactly the state someone runs `doctor` in, and a stack trace there answers
+ * nothing.
+ */
 export function readMeta(repoPath: string): Meta | undefined {
   const path = join(repoPath, META_FILE);
   if (!existsSync(path)) return undefined;
-  const m = JSON.parse(readFileSync(path, "utf8")) as Meta;
-  return m.schemaVersion === 1 ? m : undefined;
+  try {
+    const m = JSON.parse(readFileSync(path, "utf8")) as Meta;
+    return m.schemaVersion === 1 ? m : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Where a skill's bytes live in the repo. The `apply` direction's only path builder. */

@@ -14,12 +14,17 @@ import { join } from "node:path";
 import { resolveStorePaths } from "../src/store/paths.js";
 import {
   readState,
+  readSkills,
+  readPlugins,
+  readMarketplaces,
+  readPluginSkillNames,
   readMcpServerNames,
   stageAndSwapSkill,
   readSkillFiles,
   hashSkillDir,
   classifySkillDir,
   ensureSymlink,
+  inspectLink,
 } from "../src/store/claude.js";
 import { hashFolder } from "../src/fork-hashing.js";
 
@@ -219,6 +224,74 @@ test("a real dir identical to its twin is relinked — pure cleanup", () => {
       realpathSync(join(paths.claudeSkills, "context7-mcp")),
       realpathSync(join(paths.agentsSkills, "context7-mcp")),
     );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a plain file squatting a skill name is classified, never hashed", () => {
+  // `readdir` on a file is ENOTDIR. That threw out of `hashSkillDir` and took `doctor` — the
+  // command you run on exactly this mess — down with a stack trace. → LinkState "foreign"
+  const home = seedHome();
+  try {
+    const paths = resolveStorePaths({ HOME: home });
+    mkdirSync(paths.claudeSkills, { recursive: true });
+    writeFileSync(join(paths.claudeSkills, "caveman"), "a stray note, not a skill\n");
+
+    assert.equal(inspectLink("caveman", paths), "foreign");
+    // and the write layer leaves someone else's file exactly where it is
+    assert.equal(ensureSymlink("caveman", paths), "skipped-foreign");
+    assert.equal(
+      readFileSync(join(paths.claudeSkills, "caveman"), "utf8"),
+      "a stray note, not a skill\n",
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a store twin that is a file, not a dir, is classified too", () => {
+  // The mirror image, reachable from the link side of doctor's union: a real dir under
+  // ~/.claude/skills whose ~/.agents twin is a stray file.
+  const home = seedHome();
+  try {
+    const paths = resolveStorePaths({ HOME: home });
+    mkdirSync(join(paths.claudeSkills, "notes"), { recursive: true });
+    writeFileSync(join(paths.claudeSkills, "notes", "SKILL.md"), "# notes\n");
+    writeFileSync(join(paths.agentsSkills, "notes"), "not a skill dir\n");
+
+    assert.equal(inspectLink("notes", paths), "divergent");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a truncated plugins or marketplaces file degrades to empty, never a throw", () => {
+  // Half-written JSON is precisely the state someone runs `doctor` in; one degraded check
+  // beats a dead command.
+  const home = seedHome();
+  try {
+    const paths = resolveStorePaths({ HOME: home });
+    writeFileSync(paths.installedPlugins, '{"version": 2, "plugins": {');
+    writeFileSync(paths.knownMarketplaces, "{");
+
+    assert.deepEqual(readPlugins(paths), []);
+    assert.deepEqual(readMarketplaces(paths), []);
+    assert.deepEqual([...readPluginSkillNames(paths)], []);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a truncated skill-lock still throws — silence there would corrupt a push", () => {
+  // The deliberate asymmetry. `build` maps a skill with no lock entry to `originClass:
+  // "authored"` and drops its sourceUrl, and `mergeUnion` lets local win — so swallowing this
+  // read would commit a lock that erases every skill's provenance. Loud is the only safe side.
+  const home = seedHome();
+  try {
+    const paths = resolveStorePaths({ HOME: home });
+    writeFileSync(paths.skillLock, '{"version": 3, "skills": {');
+    assert.throws(() => readSkills(paths));
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

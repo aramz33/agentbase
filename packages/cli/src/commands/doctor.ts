@@ -133,7 +133,7 @@ const LABEL: Record<LinkState, string> = {
   missing: "not linked",
   dangling: "dangling link",
   stale: "link points at the wrong skill",
-  foreign: "link owned by something else",
+  foreign: "owned by something else",
   divergent: "copy that diverged from the store",
   copy: "copy where a link belongs",
 };

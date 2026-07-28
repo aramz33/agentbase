@@ -159,6 +159,62 @@ test("an unlinked store skill is a finding — unless a plugin already surfaces 
   }
 });
 
+test("a stray file where a link belongs is a finding, not a crash", async () => {
+  // The setup doctor exists to diagnose used to kill it: the file reaches `inspectLink` from
+  // the store side of the union, and hashing it is ENOTDIR. → store.inspectLink
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    link(sb.home, "caveman");
+    link(sb.home, "humanizer");
+    const links = join(sb.home, ".claude", "skills");
+    writeFileSync(join(links, "research-lookup"), "a note someone dropped in here\n");
+
+    const r = recorder();
+    assert.equal(doctor({}, r.log), ExitCode.Drift);
+    assert.ok(r.lines.some((l) => l.startsWith("    research-lookup")), r.text);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("a truncated meta.json costs one unknown check, not the command", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    linkAll(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+    writeFileSync(
+      join(sb.home, ".agentbase", "env", ".agentbase", "meta.json"),
+      '{"schemaVersion": 1, "missingSecrets": [',
+    );
+
+    const r = recorder();
+    doctor({}, r.log);
+    assert.match(check(r.lines, "secrets"), /^ \?.*no env repo metadata/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("a truncated known_marketplaces.json costs one check, not the command", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    linkAll(sb.home);
+    writeFileSync(join(sb.home, ".claude", "plugins", "known_marketplaces.json"), "{");
+    mkdirSync(join(sb.home, ".claude", "plugins", "marketplaces", "official"), { recursive: true });
+
+    const r = recorder();
+    assert.equal(doctor({}, r.log), ExitCode.Drift);
+    // nothing parses as known, so every checkout on disk reads as an orphan — degraded, alive
+    assert.match(check(r.lines, "marketplaces"), /1 orphan checkout/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
 test("a real directory where a link belongs is reported and left untouched", async () => {
   const sb = sandbox();
   try {
