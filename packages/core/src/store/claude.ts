@@ -14,7 +14,7 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, isAbsolute } from "node:path";
 import type { StorePaths } from "./paths.js";
 import { hashFolder, isVolatile, type FileEntry } from "../fork-hashing.js";
 import type { Bucket } from "../overlay.js";
@@ -162,6 +162,9 @@ export function readPlugins(paths: StorePaths): InstalledPlugin[] {
 export function readPluginSkillNames(paths: StorePaths): Set<string> {
   const names = new Set<string>();
   for (const p of readPlugins(paths)) {
+    // An entry with no installPath yields `join("", "skills")` = "skills", which resolves
+    // against process.cwd() — the verdict would depend on where the command was run from.
+    if (!isAbsolute(p.installPath)) continue;
     const dir = join(p.installPath, "skills");
     if (!existsSync(dir)) continue;
     for (const d of readdirSync(dir, { withFileTypes: true })) {

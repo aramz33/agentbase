@@ -159,6 +159,33 @@ test("an unlinked store skill is a finding — unless a plugin already surfaces 
   }
 });
 
+test("the verdict does not depend on which directory doctor was run from", async () => {
+  // A malformed plugin entry made the coverage probe read the RELATIVE path "skills", so a
+  // cwd carrying `skills/<name>/` credited a plugin that is not installed — an unlinked skill
+  // reported as covered and the whole run exiting 0. → store.readPluginSkillNames
+  const sb = sandbox();
+  const cwd = process.cwd();
+  try {
+    seedStore(sb.home);
+    link(sb.home, "caveman");
+    link(sb.home, "humanizer");
+    writeFileSync(
+      join(sb.home, ".claude", "plugins", "installed_plugins.json"),
+      JSON.stringify({ version: 2, plugins: { "broken@official": [{ scope: "user" }] } }),
+    );
+    mkdirSync(join(sb.home, "elsewhere", "skills", "research-lookup"), { recursive: true });
+    process.chdir(join(sb.home, "elsewhere"));
+
+    const r = recorder();
+    assert.equal(doctor({}, r.log), ExitCode.Drift);
+    assert.match(check(r.lines, "symlinks"), /1 not linked/);
+    assert.equal(r.text.includes("covered by an installed plugin"), false, r.text);
+  } finally {
+    process.chdir(cwd);
+    sb.cleanup();
+  }
+});
+
 test("a stray file where a link belongs is a finding, not a crash", async () => {
   // The setup doctor exists to diagnose used to kill it: the file reaches `inspectLink` from
   // the store side of the union, and hashing it is ENOTDIR. → store.inspectLink

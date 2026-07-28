@@ -229,6 +229,28 @@ test("a real dir identical to its twin is relinked — pure cleanup", () => {
   }
 });
 
+test("a plugin entry with no installPath never credits the working directory", () => {
+  // `readPlugins` tolerates a missing field, so `join("", "skills")` is the RELATIVE path
+  // "skills" — resolved against process.cwd(). Run from a repo that happens to carry
+  // `skills/<name>/`, doctor read an unlinked skill as plugin-covered and printed ok.
+  const home = seedHome();
+  const cwd = process.cwd();
+  try {
+    const paths = resolveStorePaths({ HOME: home });
+    writeFileSync(
+      paths.installedPlugins,
+      JSON.stringify({ version: 2, plugins: { "broken@official": [{ scope: "user" }] } }),
+    );
+    mkdirSync(join(home, "elsewhere", "skills", "caveman"), { recursive: true });
+    process.chdir(join(home, "elsewhere"));
+
+    assert.deepEqual([...readPluginSkillNames(paths)], []);
+  } finally {
+    process.chdir(cwd);
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("a plain file squatting a skill name is classified, never hashed", () => {
   // `readdir` on a file is ENOTDIR. That threw out of `hashSkillDir` and took `doctor` — the
   // command you run on exactly this mess — down with a stack trace. → LinkState "foreign"
