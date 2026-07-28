@@ -5,6 +5,9 @@ import { readFileSync } from "node:fs";
 import type { StoreState, Lock } from "../src/index.js";
 
 type SchemaProps = { properties: Record<string, unknown> };
+/** no tombstones in play; the tombstone cases below name their own baseline set */
+const NO_BASELINES: ReadonlySet<string> = new Set();
+
 type SchemaShape = SchemaProps & {
   $defs: Record<"skill" | "plugin" | "marketplace" | "deletion", SchemaProps>;
 };
@@ -197,7 +200,7 @@ test("mergeUnion keeps the other machine's skills and plugins, local wins on ove
   };
 
   // the repo carries bytes for home-only but not for bytes-gone
-  const merged = mergeUnion(mine, theirs, new Set(["adam-vault", "caveman", "home-only"]));
+  const merged = mergeUnion(mine, theirs, new Set(["adam-vault", "caveman", "home-only"]), NO_BASELINES);
 
   assert.deepEqual(merged.skills.map((s) => s.name), ["adam-vault", "caveman", "home-only"]);
   // local wins: adam-vault keeps MY entry, not theirs
@@ -213,7 +216,7 @@ test("mergeUnion keeps the other machine's skills and plugins, local wins on ove
 
 test("mergeUnion with no previous lock is the identity", () => {
   const mine = build(state, { now: "t" });
-  assert.deepEqual(mergeUnion(mine, undefined, new Set()), mine);
+  assert.deepEqual(mergeUnion(mine, undefined, new Set(), NO_BASELINES), mine);
 });
 
 test("docs/lock.schema.json declares exactly the keys a built lock carries", () => {

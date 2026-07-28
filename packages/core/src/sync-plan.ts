@@ -39,6 +39,12 @@ export interface SyncPlanInput {
   local: readonly SkillOnDisk[];
   /** `learned/` and friends never travel → store.classifySkillDir. */
   bucketOf: (name: string) => Bucket;
+  /**
+   * Names the lock records as deleted. A tombstoned skill is absent from `refs`, so without
+   * this it reads as "exists only here" and `sync` offers to publish it — answering yes would
+   * undo a deletion through the one command that never mentions the word.
+   */
+  deleted: ReadonlySet<string>;
 }
 
 /**
@@ -51,7 +57,7 @@ export interface SyncPlanInput {
  *   carries its provenance so an unexplained local dir is not blessed into the shared store by
  *   reflex.
  */
-export function computeSyncPlan({ ops, refs, local, bucketOf }: SyncPlanInput): SyncPlan {
+export function computeSyncPlan({ ops, refs, local, bucketOf, deleted }: SyncPlanInput): SyncPlan {
   const refAt = new Map(refs.map((r) => [r.name, r.modifiedAt]));
   const localAt = new Map(local.map((s) => [s.name, s.modifiedAt]));
   const inLock = new Set(refs.map((r) => r.name));
@@ -65,7 +71,7 @@ export function computeSyncPlan({ ops, refs, local, bucketOf }: SyncPlanInput): 
     });
 
   const publish = local
-    .filter((s) => !inLock.has(s.name) && bucketOf(s.name) === "shared")
+    .filter((s) => !inLock.has(s.name) && !deleted.has(s.name) && bucketOf(s.name) === "shared")
     .map((s): Publishable => ({ name: s.name, tracked: s.lockEntry !== undefined }));
 
   return { conflicts, publish };

@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import { computeSyncPlan } from "../src/sync-plan.js";
 import type { Op, SkillRef, SkillOnDisk } from "../src/index.js";
 
+/** most cases have no tombstones; the ones that do say so at the call site */
+const NONE: ReadonlySet<string> = new Set();
+
 const T1 = "2026-07-27T10:00:00.000Z";
 const T2 = "2026-07-27T12:00:00.000Z";
 
@@ -42,6 +45,7 @@ test("only resolvable skips become conflicts, and newest picks the side", () => 
     refs: [ref("mine-newer", T1), ref("theirs-newer", T2)],
     local: [disk("mine-newer", T2), disk("theirs-newer", T1)],
     bucketOf: shared,
+    deleted: NONE,
   });
 
   assert.deepEqual(plan.conflicts.map((c) => c.name), ["mine-newer", "theirs-newer"]);
@@ -61,6 +65,7 @@ test("a missing or equal timestamp yields no default rather than a guess", () =>
     refs: [ref("no-store-time"), ref("no-local-time", T1), ref("same-time", T1)],
     local: [disk("no-store-time", T1), disk("no-local-time"), disk("same-time", T1)],
     bucketOf: shared,
+    deleted: NONE,
   });
   assert.deepEqual(plan.conflicts.map((c) => c.newer), [undefined, undefined, undefined]);
 });
@@ -76,10 +81,28 @@ test("publish is local-only, shared-bucket, and carries provenance", () => {
       disk("learned", T1),
     ],
     bucketOf: (n) => (n === "learned" ? "per-machine" : "shared"),
+    deleted: NONE,
   });
 
   assert.deepEqual(plan.publish, [
     { name: "home-only", tracked: true },
     { name: "mystery", tracked: false },
   ]);
+});
+
+/**
+ * A tombstoned skill is absent from the lock's refs, so it looks exactly like a local-only one.
+ * Offering it would let `sync` hand back what `prune` removed, through the one command whose
+ * vocabulary never mentions deletion. → LOG#^removal-tombstones
+ */
+test("a tombstoned skill is never offered for publishing", () => {
+  const plan = computeSyncPlan({
+    ops: [],
+    refs: [],
+    local: [disk("home-only", T1, true), disk("buried", T1, true)],
+    bucketOf: shared,
+    deleted: new Set(["buried"]),
+  });
+
+  assert.deepEqual(plan.publish, [{ name: "home-only", tracked: true }]);
 });

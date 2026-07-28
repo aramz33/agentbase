@@ -109,11 +109,17 @@ export function build(state: StoreState, opts: BuildOptions = {}): Lock {
  * A `previous` skill whose bytes are no longer in the repo is dropped: a ref without bytes is
  * an entry `apply` can only skip.
  */
+/**
+ * `heldBaselines` is REQUIRED, and deliberately not defaulted: an empty set silently retires
+ * every tombstone whose skill this machine holds, which is the resurrection the tombstones
+ * exist to stop. Defaulted, `sync` — the lock's second writer — picked the unsafe value by
+ * saying nothing. A required parameter makes the compiler name every caller.
+ */
 export function mergeUnion(
   local: Lock,
   previous: Lock | undefined,
   repoSkills: ReadonlySet<string>,
-  heldBaselines: ReadonlySet<string> = new Set(),
+  heldBaselines: ReadonlySet<string>,
 ): Lock {
   const keep = <T>(mine: T[], theirs: T[], key: (t: T) => string, extra: (t: T) => boolean) => {
     const seen = new Set(mine.map(key));

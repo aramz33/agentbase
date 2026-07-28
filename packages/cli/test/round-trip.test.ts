@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join } from "node:path";
 import { ExitCode } from "@agentbase/core";
 import { init } from "../src/commands/init.js";
+import { sync } from "../src/commands/sync.js";
 import { push } from "../src/commands/push.js";
 import { apply } from "../src/commands/apply.js";
 import {
@@ -16,6 +17,8 @@ import {
   secondHome,
   useHome,
   remoteFile,
+  remoteFiles,
+  answers,
   quiet,
   recorder,
   noPackages,
@@ -147,6 +150,12 @@ test("a skill deleted on A is gone from B after one round trip, and never resurr
       ExitCode.Clean,
     );
     assert.ok(!publishes(sb.remote, "caveman"), "the ref survived the tombstone");
+    // the LOCK is not enough: the tombstone hides the ref whether or not the bytes went away,
+    // and bytes left behind keep the skill re-referencable by whoever pushes next
+    assert.ok(
+      !remoteFiles(sb.remote).some((f) => f.startsWith("skills/caveman/")),
+      "the bytes stayed in the shared repo",
+    );
 
     // ---- B: the additive path reports it and removes nothing. This is the hook path.
     useHome(b);
@@ -218,6 +227,65 @@ test("re-creating a deleted skill retires its tombstone", async () => {
 
     assert.ok(publishes(sb.remote, "caveman"), "the re-created skill never published");
     assert.deepEqual(publishedLock(sb.remote).deletions, [], "the tombstone outlived what it buried");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+/**
+ * `sync` is the lock's second writer, and the one command that never says "delete". A
+ * tombstoned skill is absent from the lock's refs, so it reads as "exists only here" — the
+ * publish prompt would hand back exactly what was just removed.
+ */
+test("sync cannot publish a deletion back", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+
+    const b = secondHome(sb);
+    await init({ repo: sb.remote }, quiet);
+    await apply({}, quiet, noPackages);
+
+    // A prunes while B still holds the bytes and its baseline
+    useHome(sb.home);
+    await apply({}, quiet, noPackages);
+    rmSync(skillDir(sb.home, "caveman"), { recursive: true, force: true });
+    assert.equal(await push(quiet, { prune: true, confirm: machineId(sb.home) }), ExitCode.Clean);
+
+    // B syncs and says yes to everything on offer
+    useHome(b);
+    assert.equal(await sync({}, quiet, answers("y")), ExitCode.Clean);
+
+    assert.ok(!publishes(sb.remote, "caveman"), "sync published a skill the lock says was deleted");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+/**
+ * `wiki/tui-screens.md`: non-TTY without `--confirm` refuses and does not act, exit 2. Every
+ * other prune test passes `confirm`, which short-circuits before the TTY check is consulted.
+ */
+test("a destructive path with no confirm and no terminal refuses, both directions", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+    await apply({}, quiet, noPackages);
+    rmSync(skillDir(sb.home, "caveman"), { recursive: true, force: true });
+
+    // the suite runs non-TTY, so omitting `confirm` IS the unattended case
+    assert.equal(await push(quiet, { prune: true }), ExitCode.Conflict);
+    assert.ok(publishes(sb.remote, "caveman"), "an unconfirmed push still published the deletion");
+
+    // and the receiving half, on a machine that has a pending tombstone
+    assert.equal(await push(quiet, { prune: true, confirm: machineId(sb.home) }), ExitCode.Clean);
+    writeSkill(sb.home, "caveman", "# back by hand, so there is something to refuse to remove\n");
+    assert.equal(await apply({ prune: true }, quiet, noPackages), ExitCode.Conflict);
+    assert.ok(existsSync(join(skillDir(sb.home, "caveman"), "SKILL.md")), "it removed anyway");
   } finally {
     sb.cleanup();
   }
