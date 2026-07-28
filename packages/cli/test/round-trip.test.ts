@@ -4,7 +4,7 @@
 // → wiki/dev-setup.md, "the union push proving itself"
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ExitCode } from "@agentbase/core";
 import { init } from "../src/commands/init.js";
@@ -31,6 +31,27 @@ function writeSkill(home: string, name: string, body: string): void {
   mkdirSync(skillDir(home, name), { recursive: true });
   writeFileSync(join(skillDir(home, name), "SKILL.md"), body);
 }
+
+/** the typed confirmation is this machine's own name, so a test has to read it back */
+function machineId(home: string): string {
+  const cfg = readFileSync(join(home, ".agentbase", "config.json"), "utf8");
+  return (JSON.parse(cfg) as { machineId: string }).machineId;
+}
+
+interface PublishedLock {
+  skills: { name: string }[];
+  deletions: { name: string }[];
+}
+
+/**
+ * Parsed, never grepped: a tombstone carries the deleted skill's name, so a substring check
+ * for it reads a correct prune as a failed one.
+ */
+const publishedLock = (remote: string): PublishedLock =>
+  JSON.parse(remoteFile(remote, "agentbase.lock.json")) as PublishedLock;
+
+const publishes = (remote: string, name: string): boolean =>
+  publishedLock(remote).skills.some((s) => s.name === name);
 
 test("A publishes, B publishes back, A gains B's skill and keeps its own", async () => {
   const sb = sandbox();
@@ -80,6 +101,123 @@ test("A publishes, B publishes back, A gains B's skill and keeps its own", async
       r.lines.some((l) => l.startsWith("plan") && l.includes("nothing to do")),
       `A's second apply still planned work: ${r.lines.join(" | ")}`,
     );
+  } finally {
+    sb.cleanup();
+  }
+});
+
+/**
+ * The hole the audit found, closed end to end: before tombstones, `mergeUnion` + local-wins
+ * meant a skill deleted on A came back on the next apply, forever.
+ *
+ * The load-bearing step is B's push BEFORE B prunes — B still holds the bytes and its baseline,
+ * so a naive union would re-publish exactly what A just removed.
+ */
+test("a skill deleted on A is gone from B after one round trip, and never resurrects", async () => {
+  const sb = sandbox();
+  try {
+    // ---- A publishes, B joins, applies (so it owns baselines) and adds one of its own
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    assert.equal(await push(quiet), ExitCode.Clean);
+
+    const b = secondHome(sb);
+    writeSkill(b, "b-only", "# authored on B\n");
+    await init({ repo: sb.remote }, quiet);
+    assert.equal(await apply({}, quiet, noPackages), ExitCode.Clean);
+    assert.equal(await push(quiet), ExitCode.Clean);
+
+    // ---- A deletes a skill by hand, the way anyone deletes one
+    useHome(sb.home);
+    await apply({}, quiet, noPackages);
+    rmSync(skillDir(sb.home, "caveman"), { recursive: true, force: true });
+
+    // a plain push names it and does nothing — deleting everywhere is never implicit
+    const r = recorder();
+    assert.equal(await push(r.log), ExitCode.Clean);
+    assert.ok(
+      r.lines.some((l) => l.includes("deleted here") && l.includes("--prune")),
+      `a deliberate deletion went unmentioned: ${r.lines.join(" | ")}`,
+    );
+    assert.ok(publishes(sb.remote, "caveman"), "a bare push must not publish deletions");
+
+    // ---- A publishes the deletion
+    assert.equal(
+      await push(quiet, { prune: true, confirm: machineId(sb.home) }),
+      ExitCode.Clean,
+    );
+    assert.ok(!publishes(sb.remote, "caveman"), "the ref survived the tombstone");
+
+    // ---- B: the additive path reports it and removes nothing. This is the hook path.
+    useHome(b);
+    const r2 = recorder();
+    assert.equal(await apply({}, r2.log, noPackages), ExitCode.Clean);
+    assert.ok(r2.lines.some((l) => l.startsWith("prune") && l.includes("1 pending")));
+    assert.ok(
+      existsSync(join(skillDir(b, "caveman"), "SKILL.md")),
+      "apply deleted without being asked — the auto path must stay additive",
+    );
+
+    // THE resurrection case: B pushes while it still holds the bytes and the baseline
+    assert.equal(await push(quiet), ExitCode.Clean);
+    assert.ok(!publishes(sb.remote, "caveman"), "B's push resurrected the deletion");
+
+    // ---- B prunes deliberately, and only then are the bytes gone
+    assert.equal(
+      await apply({ prune: true, confirm: machineId(b) }, quiet, noPackages),
+      ExitCode.Clean,
+    );
+    assert.ok(!existsSync(skillDir(b, "caveman")), "prune left the bytes behind");
+    assert.ok(
+      existsSync(join(skillDir(b, "b-only"), "SKILL.md")),
+      "a skill that was never part of the deletion must survive it",
+    );
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("a wrong --confirm removes nothing", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+    await apply({}, quiet, noPackages);
+    rmSync(skillDir(sb.home, "caveman"), { recursive: true, force: true });
+
+    assert.equal(await push(quiet, { prune: true, confirm: "not-this-machine" }), ExitCode.Conflict);
+    assert.ok(
+      publishes(sb.remote, "caveman"),
+      "a refused confirmation still published the tombstone",
+    );
+  } finally {
+    sb.cleanup();
+  }
+});
+
+/**
+ * A name that comes back is not the thing that was buried: after a prune the baseline is gone,
+ * so the machine holds new bytes under a reused name. Suppressing those forever would make a
+ * deletion permanent vocabulary rather than an act.
+ */
+test("re-creating a deleted skill retires its tombstone", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+    await apply({}, quiet, noPackages);
+
+    rmSync(skillDir(sb.home, "caveman"), { recursive: true, force: true });
+    assert.equal(await push(quiet, { prune: true, confirm: machineId(sb.home) }), ExitCode.Clean);
+    assert.ok(!publishes(sb.remote, "caveman"));
+
+    writeSkill(sb.home, "caveman", "# a different caveman entirely\n");
+    assert.equal(await push(quiet), ExitCode.Clean);
+
+    assert.ok(publishes(sb.remote, "caveman"), "the re-created skill never published");
+    assert.deepEqual(publishedLock(sb.remote).deletions, [], "the tombstone outlived what it buried");
   } finally {
     sb.cleanup();
   }

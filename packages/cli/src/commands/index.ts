@@ -51,16 +51,24 @@ export function registerCommands(program: Command): void {
   program
     .command("push")
     .description("build lock + skill bytes, secret gate, commit + push")
-    .action(() => run(() => push()));
+    .option("--prune", "publish this machine's deletions — removes them everywhere")
+    .option("--confirm <machine>", "this machine's name, the scripted form of the typed confirm")
+    .action((opts: { prune?: boolean; confirm?: string }) =>
+      run(() => push(console.log, { prune: opts.prune, confirm: opts.confirm })),
+    );
 
   // `pull` is the same verb — wiki/cli-ux.md lists them as one row, so it aliases rather
-  // than growing a second implementation. `--prune` / `--rev` stay unbuilt on purpose.
+  // than growing a second implementation. `--rev` stays unbuilt on purpose.
   for (const name of ["apply", "pull"]) {
     program
       .command(name)
-      .description("reconstruct env from the lock (additive; never removes)")
+      .description("reconstruct env from the lock (additive unless --prune)")
       .option("--dry-run", "print the plan, mutate nothing")
-      .action((opts: { dryRun?: boolean }) => run(() => apply({ dryRun: opts.dryRun })));
+      .option("--prune", "carry out the lock's pending deletions here — the only destructive path")
+      .option("--confirm <machine>", "this machine's name, the scripted form of the typed confirm")
+      .action((opts: { dryRun?: boolean; prune?: boolean; confirm?: string }) =>
+        run(() => apply({ dryRun: opts.dryRun, prune: opts.prune, confirm: opts.confirm })),
+      );
   }
 
   program

@@ -111,10 +111,10 @@ test("render uses the frozen plan format", () => {
 // --- package reconciler ---
 
 const mkt = (name: string, fetchUrl = `https://github.com/x/${name}.git`) =>
-  ({ name, applyClass: "git-checkout", fetchUrl }) as const;
+  ({ name, fetchUrl }) as const;
 const plug = (name: string, marketplace: string, gitCommitSha = "aaa") =>
   ({
-    name, marketplace, gitCommitSha, applyClass: "reclone-url@sha",
+    name, marketplace, gitCommitSha,
     fetchUrl: "", originClass: "sourced", scope: "user", version: "1",
   }) as const;
 

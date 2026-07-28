@@ -5,7 +5,9 @@ import { readFileSync } from "node:fs";
 import type { StoreState, Lock } from "../src/index.js";
 
 type SchemaProps = { properties: Record<string, unknown> };
-type SchemaShape = SchemaProps & { $defs: Record<"skill" | "plugin" | "marketplace", SchemaProps> };
+type SchemaShape = SchemaProps & {
+  $defs: Record<"skill" | "plugin" | "marketplace" | "deletion", SchemaProps>;
+};
 
 // Real-store subset: a github marketplace, a git-url marketplace, a SHA-only-pin plugin,
 // a sourced skill, and one untracked (authored) skill.
@@ -24,26 +26,26 @@ const state: StoreState = {
   ],
 };
 
-test("build resolves applyClass/fetchUrl and strips machine paths", () => {
+test("build resolves fetchUrl per source kind and strips machine paths", () => {
   const lock = build(state, { now: "2026-07-23T00:00:00.000Z" });
-  assert.equal(lock.schemaVersion, 1);
+  assert.equal(lock.schemaVersion, 2);
 
   const ecc = lock.marketplaces.find((m) => m.name === "everything-claude-code")!;
-  assert.equal(ecc.applyClass, "git-checkout");
   assert.equal(ecc.fetchUrl, "https://github.com/affaan-m/everything-claude-code.git");
 
   const off = lock.marketplaces.find((m) => m.name === "claude-plugins-official")!;
-  assert.equal(off.applyClass, "reclone-url@sha");
   assert.equal(off.fetchUrl, "https://github.com/anthropics/claude-plugins-official.git");
 
-  // plugins: uniformly reclone-url@sha; fetchUrl inherited from the marketplace
+  // plugins inherit their marketplace's URL — that is the whole fetch path, since replay is
+  // by name and no `claude` command takes a sha
   const c7 = lock.plugins.find((p) => p.name === "context7")!;
-  assert.equal(c7.applyClass, "reclone-url@sha");
   assert.equal(c7.fetchUrl, off.fetchUrl);
   assert.equal(c7.version, "unknown");
 
-  // no machine-absolute paths leak into the manifest
+  // `applyClass` was dead data in a published artifact — dispatch reads `fetchUrl`
   const blob = JSON.stringify(lock);
+  assert.ok(!blob.includes("applyClass"), "dropped at schemaVersion 2");
+  // no machine-absolute paths leak into the manifest
   assert.ok(!blob.includes("/abs/"));
   assert.ok(!blob.includes("installPath"));
 });
@@ -69,7 +71,72 @@ test("serialize → parse round-trips", () => {
 });
 
 test("parse rejects an unsupported schemaVersion", () => {
-  assert.throws(() => parse(JSON.stringify({ schemaVersion: 2, marketplaces: [], plugins: [], skills: [] })));
+  assert.throws(() => parse(JSON.stringify({ schemaVersion: 3, marketplaces: [], plugins: [], skills: [] })));
+});
+
+/**
+ * The live store held a v1 lock at the bump, and every command reads the lock before anything
+ * can rewrite it — a hard reject would have wedged the machine with no way back through the CLI.
+ */
+test("parse still reads a v1 lock, and its absent deletions read as none", () => {
+  const v1 = parse(
+    JSON.stringify({
+      schemaVersion: 1,
+      minWrapperVersion: "0.1.0",
+      generatedAt: "t",
+      marketplaces: [{ name: "m", applyClass: "git-checkout", fetchUrl: "https://x/y.git" }],
+      plugins: [],
+      skills: [{ name: "caveman", originClass: "sourced" }],
+    }),
+  );
+  assert.deepEqual(v1.deletions, []);
+  assert.equal(v1.skills.length, 1);
+});
+
+// --- tombstones (removal model) ---
+
+test("a tombstone drops the ref on both sides of the union", () => {
+  const mine = build(state, {
+    now: "t",
+    deletions: [{ name: "caveman", at: "2026-07-28T00:00:00.000Z", by: "mba" }],
+  });
+  const theirs: Lock = { ...mine, deletions: [], skills: [{ name: "caveman", originClass: "sourced" }] };
+
+  // this machine still holds caveman's baseline, so it is the thing that was deleted
+  const merged = mergeUnion(mine, theirs, new Set(["caveman", "adam-vault"]), new Set(["caveman"]));
+
+  assert.ok(!merged.skills.some((s) => s.name === "caveman"), "not from local, not from previous");
+  assert.deepEqual(merged.deletions.map((d) => d.name), ["caveman"]);
+});
+
+test("a tombstoned name with no baseline is new content, and it buries the tombstone", () => {
+  // B pruned caveman, then authored a different skill under the same name. Nothing on B has a
+  // baseline for it any more, so suppressing it forever would be suppressing the wrong bytes.
+  const mine = build(state, { now: "t" });
+  const theirs: Lock = {
+    ...mine,
+    skills: [],
+    deletions: [{ name: "caveman", at: "2026-07-28T00:00:00.000Z", by: "other" }],
+  };
+
+  const merged = mergeUnion(mine, theirs, new Set(["caveman", "adam-vault"]), new Set());
+
+  assert.ok(merged.skills.some((s) => s.name === "caveman"), "re-created, so it publishes");
+  assert.deepEqual(merged.deletions, [], "and the tombstone is retired");
+});
+
+test("an existing tombstone is never re-stamped, so push does not commit once per session", () => {
+  const old = { name: "caveman", at: "2026-07-01T00:00:00.000Z", by: "mba" };
+  const previous: Lock = { ...build(state, { now: "t" }), skills: [], deletions: [old] };
+  const mine = build(state, {
+    now: "t",
+    deletions: [{ name: "caveman", at: "2026-07-28T00:00:00.000Z", by: "mba" }],
+  });
+
+  const merged = mergeUnion(mine, previous, new Set(["adam-vault"]), new Set(["caveman"]));
+
+  assert.equal(merged.deletions[0]!.at, old.at, "the repo's stamp wins over a fresh one");
+  assert.ok(sameContent(merged, mergeUnion(mine, merged, new Set(["adam-vault"]), new Set(["caveman"]))));
 });
 
 test("diff: added/removed skills + plugin sha change", () => {
@@ -126,7 +193,7 @@ test("mergeUnion keeps the other machine's skills and plugins, local wins on ove
       { ...mine.plugins[0]!, gitCommitSha: "OLDSHA" },
       { ...mine.plugins[0]!, name: "home-plugin", gitCommitSha: "homesha" },
     ],
-    marketplaces: [{ name: "home-mkt", applyClass: "git-checkout", fetchUrl: "https://x/y.git" }],
+    marketplaces: [{ name: "home-mkt", fetchUrl: "https://x/y.git" }],
   };
 
   // the repo carries bytes for home-only but not for bytes-gone
@@ -160,7 +227,11 @@ test("docs/lock.schema.json declares exactly the keys a built lock carries", () 
   // one fixture carrying every optional field, so set equality is the honest assertion
   const lock = build(
     { ...state, skills: state.skills.map((s) => ({ ...s, modifiedAt: "2026-07-27T12:00:00.000Z" })) },
-    { now: "2026-07-23T00:00:00.000Z", hashOf: () => "v1:abc" },
+    {
+      now: "2026-07-23T00:00:00.000Z",
+      hashOf: () => "v1:abc",
+      deletions: [{ name: "gone", at: "2026-07-28T00:00:00.000Z", by: "mba" }],
+    },
   );
 
   const declared = (o: { properties: Record<string, unknown> }) => Object.keys(o.properties).sort();
@@ -170,4 +241,5 @@ test("docs/lock.schema.json declares exactly the keys a built lock carries", () 
   assert.deepEqual(declared(schema.$defs.skill), emitted(lock.skills));
   assert.deepEqual(declared(schema.$defs.plugin), emitted(lock.plugins));
   assert.deepEqual(declared(schema.$defs.marketplace), emitted(lock.marketplaces));
+  assert.deepEqual(declared(schema.$defs.deletion), emitted(lock.deletions));
 });

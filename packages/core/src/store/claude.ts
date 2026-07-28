@@ -253,6 +253,23 @@ export function readMarketplaceDirs(paths: StorePaths): string[] {
     .sort();
 }
 
+/**
+ * Remove a skill this machine holds — the only destructive write in the adapter, reached only
+ * from `apply --prune` behind a typed confirmation.
+ *
+ * The link is removed **only when it is still ours**: `inspectLink` calls a link pointing
+ * somewhere else `foreign`, and one of the real store's entries is a symlink into an Obsidian
+ * vault. Deleting the store dir out from under a foreign link is not this function's call
+ * either — it leaves the link dangling and `doctor` reports it, which is the same treatment
+ * apply already gives that case rather than repairing someone else's artifact.
+ */
+export function removeSkill(name: string, paths: StorePaths): void {
+  if (inspectLink(name, paths) === "ok") {
+    rmSync(join(paths.claudeSkills, name), { recursive: true, force: true });
+  }
+  rmSync(join(paths.agentsSkills, name), { recursive: true, force: true });
+}
+
 export function readState(paths: StorePaths): StoreState {
   return {
     skills: readSkills(paths),
