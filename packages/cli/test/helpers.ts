@@ -215,6 +215,11 @@ export function rejectPushes(remote: string): void {
   chmodSync(hook, 0o755);
 }
 
+/** Let the remote accept pushes again — a network that comes back, not a repo that changed. */
+export function allowPushes(remote: string): void {
+  rmSync(join(remote, "hooks", "pre-receive"), { force: true });
+}
+
 /** How many pushes the remote has received since `rejectPushes` was installed. */
 export function pushAttempts(remote: string): number {
   const counter = join(remote, PUSH_ATTEMPTS);
