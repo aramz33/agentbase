@@ -99,15 +99,18 @@ export async function status(opts: StatusOptions = {}, log = console.log): Promi
     outgoing.skills.added.length +
     outgoing.plugins.added.length +
     outgoing.marketplaces.added.length;
-  // ponytail: `?? 0` reads an unknown divergence as clean, the same shape of claim `doctor`'s
-  // `healthy` just stopped making. Needs a tri-state verdict here too, which is a spec call.
+  // An unknown divergence is not a clean one. `?? 0` read a clone with no tracking ref as even
+  // with origin — the exact claim `renderDivergence` two lines of output later refuses to make,
+  // and the same shape of false green `doctor` stopped printing. No third verdict is needed:
+  // `clean` is a promise, and a promise that cannot be checked is not kept. → LOG 2026-07-28
   const clean =
     ops.length === 0 &&
     pluginOps.length === 0 &&
     pushCount === 0 &&
     failed.length === 0 &&
-    (divergence?.ahead ?? 0) === 0 &&
-    (divergence?.behind ?? 0) === 0;
+    divergence !== undefined &&
+    divergence.ahead === 0 &&
+    divergence.behind === 0;
 
   if (opts.json) {
     log(
