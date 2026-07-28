@@ -303,6 +303,38 @@ test("a forked skill is held by the fork-hash check", async () => {
   }
 });
 
+test("--json carries values, not the rendered report in a wrapper", async () => {
+  // `items` were pre-formatted lines ("research-lookup  (not linked)") a consumer had to
+  // re-parse — and the marketplace one arrived as "\"juxt-claude-plugins \"", where the human
+  // quoting corrupts a value JSON already preserves exactly. Formatting is the renderer's.
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    link(sb.home, "caveman");
+    link(sb.home, "humanizer");
+    mkdirSync(join(sb.home, ".claude", "plugins", "marketplaces", "juxt-claude-plugins "), {
+      recursive: true,
+    });
+
+    const r = recorder();
+    doctor({ json: true }, r.log);
+    const out = JSON.parse(r.text) as {
+      healthy: string;
+      checks: Array<{
+        name: string;
+        items: Array<{ name: string; state?: string }>;
+      }>;
+    };
+    const items = (n: string) => out.checks.find((c) => c.name === n)!.items;
+
+    assert.deepEqual(items("marketplaces"), [{ name: "juxt-claude-plugins " }]);
+    assert.deepEqual(items("symlinks"), [{ name: "research-lookup", state: "not linked" }]);
+    assert.equal(out.healthy, "warn");
+  } finally {
+    sb.cleanup();
+  }
+});
+
 test("--json reports every check, unknowns included", async () => {
   const sb = sandbox();
   try {
@@ -312,10 +344,12 @@ test("--json reports every check, unknowns included", async () => {
     doctor({ json: true }, r.log);
 
     const out = JSON.parse(r.text) as {
-      healthy: boolean;
+      healthy: string;
       checks: Array<{ name: string; verdict: string }>;
     };
-    assert.equal(out.healthy, true);
+    // Not `true`. Nothing warned, but four of the six checks never looked — and a green tick
+    // doctor refuses to give per-check cannot reappear as the summary.
+    assert.equal(out.healthy, "unknown");
     // the checklist is frozen — a new entry here is a spec change → wiki/cli-ux.md
     assert.deepEqual(out.checks.map((c) => c.name), [
       "symlinks",

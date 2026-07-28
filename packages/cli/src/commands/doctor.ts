@@ -22,11 +22,21 @@ export interface DoctorOptions {
 
 type Verdict = "ok" | "warn" | "unknown";
 
+/**
+ * One finding, as a value. Pre-formatted lines forced a `--json` consumer to re-parse what the
+ * renderer had just composed — and quoting a marketplace name for human eyes corrupted a
+ * string JSON already carries exactly, trailing space and all.
+ */
+interface Item {
+  name: string;
+  state?: string;
+}
+
 interface Check {
   name: string;
   verdict: Verdict;
   detail: string;
-  items: string[];
+  items: Item[];
 }
 
 /**
@@ -56,20 +66,37 @@ export function doctor(opts: DoctorOptions = {}, log = console.log): number {
     },
   ];
 
+  // The worst verdict on the board, on the same three-way scale as the checks themselves. It
+  // was a boolean computed as "nothing warned", which reported an uninitialised machine as
+  // healthy off four checks that never looked — the green tick doctor refuses to give
+  // anywhere else, reappearing in the summary.
+  const healthy: Verdict = checks.some((c) => c.verdict === "warn")
+    ? "warn"
+    : checks.some((c) => c.verdict === "unknown")
+      ? "unknown"
+      : "ok";
+
   if (opts.json) {
-    log(JSON.stringify({ healthy: checks.every((c) => c.verdict !== "warn"), checks }, null, 2));
+    log(JSON.stringify({ healthy, checks }, null, 2));
   } else {
     const width = Math.max(...checks.map((c) => c.name.length));
     for (const c of checks) {
       log(`${SIGN[c.verdict]} ${c.name.padEnd(width)}  ${c.detail}`);
-      for (const item of c.items) log(`    ${item}`);
+      for (const i of c.items) log(`    ${showName(i.name)}${i.state ? `  (${i.state})` : ""}`);
     }
   }
 
-  return checks.some((c) => c.verdict === "warn") ? ExitCode.Drift : ExitCode.Clean;
+  return healthy === "warn" ? ExitCode.Drift : ExitCode.Clean;
 }
 
 const SIGN: Record<Verdict, string> = { ok: "ok", warn: " !", unknown: " ?" };
+
+/**
+ * Quoted only when the bare name would lie. The real machine carries a marketplace checkout
+ * called `"juxt-claude-plugins "` — printed unquoted, the reader cannot see what is wrong
+ * with it.
+ */
+const showName = (n: string): string => (n === n.trim() ? n : JSON.stringify(n));
 
 /**
  * Symlink integrity over the union of both layers — the store side finds skills Claude Code
@@ -127,7 +154,7 @@ function symlinks(paths: ReturnType<typeof resolveStorePaths>): Check {
     name: "symlinks",
     verdict: "warn",
     detail: [...counts].map(([state, n]) => `${n} ${LABEL[state]}`).join(" · ") + stakes + note,
-    items: found.map(([state, name]) => `${name}  (${LABEL[state]})`),
+    items: found.map(([state, name]) => ({ name, state: LABEL[state] })),
   };
 }
 
@@ -156,7 +183,7 @@ function marketplaces(paths: ReturnType<typeof resolveStorePaths>): Check {
         name: "marketplaces",
         verdict: "warn",
         detail: `${orphans.length} orphan checkout${orphans.length === 1 ? "" : "s"} — on disk, unknown to Claude Code`,
-        items: orphans.map((o) => `"${o}"`),
+        items: orphans.map((name) => ({ name })),
       };
 }
 
@@ -173,7 +200,7 @@ function forkHashes(paths: ReturnType<typeof resolveStorePaths>, repoPath?: stri
   }
   const baselines = manifest.baselines(paths);
   const dirs = new Map(store.readSkills(paths).map((s) => [s.name, s.dir]));
-  const held: string[] = [];
+  const held: Item[] = [];
   for (const ref of lockfile.parse(raw).skills) {
     const dir = dirs.get(ref.name);
     if (dir === undefined) continue;
@@ -182,7 +209,7 @@ function forkHashes(paths: ReturnType<typeof resolveStorePaths>, repoPath?: stri
       diskHash: store.hashSkillDir(dir),
       lastAppliedHash: baselines[ref.name],
     });
-    if (state !== "pristine") held.push(`${ref.name}  (${state})`);
+    if (state !== "pristine") held.push({ name: ref.name, state });
   }
   return held.length === 0
     ? { name: "fork-hashes", verdict: "ok", detail: "every synced skill matches its baseline", items: [] }
@@ -211,6 +238,6 @@ function secrets(repoPath?: string): Check {
         name: "secrets",
         verdict: "warn",
         detail: `${meta.missingSecrets.length} value${meta.missingSecrets.length === 1 ? "" : "s"} must be re-entered on this machine`,
-        items: meta.missingSecrets,
+        items: meta.missingSecrets.map((name) => ({ name })),
       };
 }
