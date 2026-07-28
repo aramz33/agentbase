@@ -61,6 +61,11 @@
         "skillFolderHash": {
           "type": "string",
           "description": "agentbase's OWN recomputed hash, populated at push (fork-hashing) — NOT the installer's .skill-lock.json value"
+        },
+        "modifiedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "latest mtime of the skill's files on the machine that pushed — sync's newest-wins input, since git does not preserve mtime"
         }
       }
     }
