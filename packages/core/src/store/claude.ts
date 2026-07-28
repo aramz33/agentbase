@@ -18,12 +18,14 @@ import { join, isAbsolute } from "node:path";
 import type { StorePaths } from "./paths.js";
 import { hashFolder, isVolatile, type FileEntry } from "../fork-hashing.js";
 import type { Bucket } from "../overlay.js";
+import type { DestinationSkill } from "../apply-plan.js";
 import type {
   StoreState,
   SkillOnDisk,
   SkillLockEntry,
   InstalledPlugin,
   Marketplace,
+  SkillRef,
 } from "../types.js";
 
 function readJson(path: string): Record<string, unknown> | undefined {
@@ -100,6 +102,37 @@ export function readSkillFiles(dir: string): FileEntry[] {
 /** The fingerprint agentbase records and compares → fork-guard. */
 export function hashSkillDir(dir: string): string {
   return hashFolder(readSkillFiles(dir));
+}
+
+/**
+ * The planner's destination half: what this machine holds for everything the lock names.
+ *
+ * One reading, three callers. `apply`, `status` and `sync` each grew their own copy of this
+ * loop and they had already diverged — `status` filtered through `readSkills`, whose
+ * `isDirectory()` answers false for a symlinked store entry, so the same store produced a
+ * different plan depending on which command asked. Presence is `existsSync`: a skill that is
+ * there is there, whatever kind of entry it is.
+ *
+ * `knownHashes` exists for `status` alone, which hashes the whole store once for three
+ * separate questions — without it that command would hash every lock-named skill twice.
+ */
+export function readDestination(
+  paths: StorePaths,
+  refs: readonly SkillRef[],
+  baselines: Record<string, string>,
+  knownHashes?: ReadonlyMap<string, string>,
+): Map<string, DestinationSkill> {
+  const dest = new Map<string, DestinationSkill>();
+  for (const ref of refs) {
+    const dir = join(paths.agentsSkills, ref.name);
+    if (!existsSync(dir)) continue; // absent → the planner installs
+    dest.set(ref.name, {
+      diskHash: knownHashes?.get(ref.name) ?? hashSkillDir(dir),
+      lastAppliedHash: baselines[ref.name],
+      hasNestedGit: existsSync(join(dir, ".git")),
+    });
+  }
+  return dest;
 }
 
 /**

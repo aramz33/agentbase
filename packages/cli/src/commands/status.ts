@@ -7,7 +7,6 @@
 // That trade is NOT bought back by `behind`: with no fetch there is no ref to count against,
 // so a never-fetched clone reads 0 and a stale one is invisible either way. What the report
 // owes the reader is the caveat, not a number it cannot stand behind. → renderDivergence
-import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
   ExitCode,
@@ -23,7 +22,6 @@ import {
   manifest,
   type Op,
   type SkillState,
-  type DestinationSkill,
 } from "@agentbase/core";
 
 export interface StatusOptions {
@@ -54,28 +52,14 @@ export async function status(opts: StatusOptions = {}, log = console.log): Promi
   // being cheap enough to run any time. Fine by hand; the wrong bar the day a hook calls it.
   const diskHash = new Map(state.skills.map((s) => [s.name, store.hashSkillDir(s.dir)]));
 
-  // 1. drift, device <- repo: literally the plan `apply` would execute. Keyed on bytes and
-  //    never on ~/.claude link state — 32 store skills carry no link on the real machine, and
-  //    counting those as drift would report a permanent, unfixable 32. → apply-plan.ts
-  //
-  // ponytail: this loop and apply's are two hand-written readings of the same destination, and
-  // they ALREADY disagree — apply asks `existsSync`, this asks `store.readSkills`, which
-  // filters on `isDirectory()` and so answers false for a symlinked store entry. Latent only
-  // because the store holds none today. The fix is one `readDestination` in core, and it wants
-  // its own pass rather than a drive-by here. → apply.ts step 2
-  const dest = new Map<string, DestinationSkill>();
-  for (const ref of lock.skills) {
-    const hash = diskHash.get(ref.name);
-    if (hash === undefined) continue; // absent → the planner installs
-    dest.set(ref.name, {
-      diskHash: hash,
-      lastAppliedHash: baselines[ref.name],
-      hasNestedGit: existsSync(join(paths.agentsSkills, ref.name, ".git")),
-    });
-  }
+  // 1. drift, device <- repo: literally the plan `apply` would execute — the same
+  //    `readDestination`, so the two commands cannot answer differently about the same store.
+  //    Keyed on bytes and never on ~/.claude link state — 32 store skills carry no link on the
+  //    real machine, and counting those as drift would report a permanent, unfixable 32.
+  //    → apply-plan.ts
   const ops = applyPlan.computePlan({
     refs: lock.skills,
-    dest,
+    dest: store.readDestination(paths, lock.skills, baselines, diskHash),
     repoSkills: new Set(repo.listSkills(cfg.repoPath)),
   });
   const pluginOps = applyPlan.computePluginPlan({
