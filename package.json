@@ -5,7 +5,7 @@
     "packages/*"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=22.8.0"
   },
   "scripts": {
     "build": "npm run build -w @agentbase/core && npm run build -w @agentbase/cli",
