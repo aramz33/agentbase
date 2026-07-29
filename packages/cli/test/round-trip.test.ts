@@ -9,6 +9,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -676,6 +677,45 @@ test("H3 — a copy where a link belongs is ours to remove, not someone else's t
     );
     assert.ok(!existsSync(skillDir(b, "caveman")), "the store dir survived a removal it owned");
     assert.ok(!existsSync(claudeLink(b, "caveman")), "the copy survived a removal it owned");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("C3 — an unreadable store is not a deletion: no baseline is forgotten blind", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+
+    const b = secondHome(sb);
+    await init({ repo: sb.remote }, quiet);
+    await apply({}, quiet, noPackages);
+
+    useHome(sb.home);
+    await apply({}, quiet, noPackages);
+    rmSync(skillDir(sb.home, "caveman"), { recursive: true, force: true });
+    await push(quiet, { prune: true, confirm: machineId(sb.home) });
+
+    // B holds the skill and its baseline, and that baseline is the only thing keeping the
+    // tombstone suppressing it. Now B's store goes away — an unmounted volume, `~/.agents` on
+    // external media, a move in progress. Every name reads absent, so an unguarded idle push
+    // drops every buried baseline at once.
+    useHome(b);
+    await apply({}, quiet, noPackages);
+    const bStore = join(b, ".agents", "skills");
+    const stash = join(b, "unmounted");
+    renameSync(bStore, stash);
+    assert.equal(await push(quiet), ExitCode.Clean);
+
+    // the volume comes back, with the skill still on it
+    renameSync(stash, bStore);
+    assert.equal(await push(quiet), ExitCode.Clean);
+    assert.ok(
+      !publishes(sb.remote, "caveman"),
+      "a blind forget retired the tombstone and republished a deliberate deletion",
+    );
   } finally {
     sb.cleanup();
   }

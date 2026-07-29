@@ -177,7 +177,13 @@ export async function push(
     // `gone` as empty (the ref is no longer in the local `previous`) and the baseline would
     // never be dropped: the name stays suppressed forever, the exact mechanism tombstones exist
     // to avoid. Still present here = still ours, so its baseline stays and keeps suppressing it.
-    const forgettable = [...buried.keys()].filter((name) => !store.skillPresent(name, paths));
+    // Guarded on the store being readable: with the root gone every name reads as absent, so an
+    // idle push would drop EVERY buried baseline at once — and a baseline this machine still
+    // needs is what keeps a tombstone suppressing a skill it still holds. Restore the volume and
+    // the next push retires those tombstones, republishing what was deliberately deleted.
+    const forgettable = store.storeReadable(paths)
+      ? [...buried.keys()].filter((name) => !store.skillPresent(name, paths))
+      : [];
 
     const committed = await git.commitAll(cfg.repoPath, `sync: ${cfg.machineId}`);
     const divergence = await git.aheadBehind(cfg.repoPath);

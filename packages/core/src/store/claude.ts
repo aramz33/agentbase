@@ -119,6 +119,19 @@ export function skillPresent(name: string, paths: StorePaths): boolean {
 }
 
 /**
+ * Can an absence be believed at all right now?
+ *
+ * With the store root gone — unmounted volume, a `~/.agents` on external media, a move in
+ * progress — `skillPresent` answers false for every name in the lock, and a caller that reads
+ * that as "the user deleted these" acts on a store it cannot see. `readSkills` already returns
+ * `[]` in the same situation, so nothing else notices either. An unknown absence is not a
+ * deletion, the same way an unknown divergence is not a clean one. → LOG#^round-trip-net-branch
+ */
+export function storeReadable(paths: StorePaths): boolean {
+  return existsSync(paths.agentsSkills);
+}
+
+/**
  * The planner's destination half: what this machine holds for everything the lock names.
  *
  * One reading, three callers. `apply`, `status` and `sync` each grew their own copy of this
