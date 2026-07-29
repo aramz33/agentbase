@@ -11,12 +11,48 @@ import {
   git,
   repo,
   config,
+  manifest,
   mutex,
+  type Deletion,
+  type StorePaths,
 } from "@agentbase/core";
+import { confirmMachine, type Ask } from "../confirm.js";
 
 const PUSH_RETRIES = 3;
 
-export async function push(log = console.log): Promise<number> {
+/**
+ * The pruning machine has to forget what it just buried, or it keeps claiming apply put those
+ * bytes here — and re-creating the name would then read as the deleted skill returning, so its
+ * own tombstone would suppress it forever. `apply --prune` does the same on the receiving side.
+ *
+ * Only after the push lands. Dropped earlier, a failed push would leave the deletion unowned:
+ * the retry recomputes `gone` from the baselines, finds none, and the tombstone could never be
+ * published at all.
+ */
+function forgetBaselines(paths: StorePaths, names: readonly string[]): void {
+  if (names.length === 0) return;
+  const prev = manifest.read(paths);
+  if (!prev) return;
+  manifest.write(paths, {
+    ...prev,
+    lastApplied: Object.fromEntries(
+      Object.entries(prev.lastApplied).filter(([name]) => !names.includes(name)),
+    ),
+  });
+}
+
+export interface PushOptions {
+  /** publish the deletions made on this machine as tombstones. Destructive for other devices. */
+  prune?: boolean;
+  /** the machine's own name, scripted form of the typed confirmation. */
+  confirm?: string;
+}
+
+export async function push(
+  log = console.log,
+  opts: PushOptions = {},
+  ask?: Ask,
+): Promise<number> {
   const paths = resolveStorePaths();
   const cfg = config.read(paths);
   if (!cfg) {
@@ -32,23 +68,61 @@ export async function push(log = console.log): Promise<number> {
     const shared = overlay.selectShared(state.skills, (s) => store.classifySkillDir(s.name));
     const excluded = state.skills.length - shared.length;
 
-    // 3. build the manifest, hashes recomputed here (never the installer's)
+    // 3. what this machine deleted. A skill the lock names, absent from disk here, WITH a
+    //    baseline: apply put it here and it is gone, so the deletion was deliberate. Without a
+    //    baseline the machine simply never had it, and the two are otherwise identical at this
+    //    point. → LOG#^removal-tombstones
+    const previousRaw = repo.readLock(cfg.repoPath);
+    const previous = previousRaw !== undefined ? lockfile.parse(previousRaw) : undefined;
+    const baselines = manifest.baselines(paths);
+    const heldBaselines = new Set(Object.keys(baselines));
+    const onDisk = new Set(state.skills.map((s) => s.name));
+    const gone = (previous?.skills ?? [])
+      .map((s) => s.name)
+      .filter((name) => !onDisk.has(name) && heldBaselines.has(name));
+
+    let deletions: Deletion[] = [];
+    if (gone.length > 0 && !opts.prune) {
+      // Named, never acted on. Without this the only feedback for a deliberate `rm` is the
+      // skill quietly coming back on the next apply — which is the bug this whole path exists
+      // to end, and staying silent about it would just move it one command over.
+      log(`note    ${gone.length} skill(s) deleted here — publish with: agentbase push --prune`);
+    }
+    if (gone.length > 0 && opts.prune) {
+      log(`prune   ${gone.length} skill(s) to remove EVERYWHERE:`);
+      for (const name of gone) log(`        - ${name}`);
+      if (!(await confirmMachine(cfg.machineId, opts.confirm, ask))) {
+        process.stderr.write("not confirmed — nothing was pruned\n");
+        return ExitCode.Conflict;
+      }
+      const at = new Date().toISOString();
+      deletions = gone.map((name) => ({ name, at, by: cfg.machineId }));
+    }
+
+    // 4. build the manifest, hashes recomputed here (never the installer's)
     const lock = lockfile.build(
       { ...state, skills: shared },
-      { hashOf: (s) => store.hashSkillDir(s.dir) },
+      { hashOf: (s) => store.hashSkillDir(s.dir), deletions },
     );
 
-    // 4. materialise the repo. The lock is only rewritten when its CONTENT moved —
+    // 5. materialise the repo. The lock is only rewritten when its CONTENT moved —
     //    `generatedAt` alone would otherwise make every run a commit (SessionEnd fires a
     //    push per session, so that is a junk commit per session).
     repo.ensureSkeleton(cfg.repoPath);
     repo.writeSkillBytes(cfg.repoPath, shared);
+    // Before `listSkills`, so the two removal mechanisms agree in one pass: the bytes are gone,
+    // therefore `mergeUnion` drops the previous ref for exactly the same reason the tombstone
+    // does. Leaving them would keep the skill re-referencable by whoever pushes next.
+    repo.removeSkillBytes(cfg.repoPath, deletions.map((d) => d.name));
 
     // The write above is additive, so the repo may hold skills this machine never had. Union
     // the lock over them or they stay as bytes no device can see. → lockfile.mergeUnion
-    const previousRaw = repo.readLock(cfg.repoPath);
-    const previous = previousRaw !== undefined ? lockfile.parse(previousRaw) : undefined;
-    const merged = lockfile.mergeUnion(lock, previous, new Set(repo.listSkills(cfg.repoPath)));
+    const merged = lockfile.mergeUnion(
+      lock,
+      previous,
+      new Set(repo.listSkills(cfg.repoPath)),
+      heldBaselines,
+    );
 
     const unchanged = previous !== undefined && lockfile.sameContent(previous, merged);
     if (!unchanged) repo.writeLock(cfg.repoPath, lockfile.serialize(merged));
@@ -57,7 +131,7 @@ export async function push(log = console.log): Promise<number> {
     if (carried > 0) log(`        ${carried} kept from other machines`);
     log(`        ${merged.plugins.length} plugins · ${merged.marketplaces.length} marketplaces`);
 
-    // 5. THE GATE — over what is about to be committed, before any commit exists
+    // 6. THE GATE — over what is about to be committed, before any commit exists
     const hits = secretScan.scan(repo.readTree(cfg.repoPath));
     if (hits.length > 0) {
       // Steps 4-5 already landed in the clone, and the gate re-scans the WHOLE tree every run.
@@ -75,7 +149,7 @@ export async function push(log = console.log): Promise<number> {
     }
     log("gate    0 secret hits");
 
-    // 6. commit + push, bounded retry on a racing remote.
+    // 7. commit + push, bounded retry on a racing remote.
     //
     //    An unchanged tree is NOT proof there is nothing to send. The commit is built before
     //    the retry loop, so a spent budget leaves it on the branch, unpublished — and from
@@ -97,6 +171,7 @@ export async function push(log = console.log): Promise<number> {
       const result = await git.push(cfg.repoPath);
       if (result.code === 0) {
         log(`push    origin ${await git.head(cfg.repoPath)}`);
+        forgetBaselines(paths, deletions.map((d) => d.name));
         return ExitCode.Clean;
       }
       const rebased = await git.pullRebase(cfg.repoPath);

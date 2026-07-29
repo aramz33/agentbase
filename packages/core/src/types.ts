@@ -1,14 +1,18 @@
 // Shared shapes. The lock is a MANIFEST + drift-oracle, NOT the source of truth
 // (skills are bytes). → wiki/lockfile-schema.md
 
-export type ApplyClass = "git-checkout" | "reclone-url@sha" | "json-fallback";
 export type OriginClass = "sourced" | "forked" | "authored" | "no-source";
 
 // --- agentbase.lock.json (portable, device-agnostic, machine paths stripped) ---
 
+/**
+ * `applyClass` is gone at schemaVersion 2. It was resolved and persisted at push so a fresh
+ * machine would not have to probe — but no `claude` command accepts a sha, so the planner
+ * dispatches on `fetchUrl` and never read it. Dead data in a published artifact.
+ * → LOG 2026-07-28, wiki/apply-engine.md
+ */
 export interface MarketplaceEntry {
   name: string;
-  applyClass: ApplyClass;
   fetchUrl: string;
 }
 
@@ -16,11 +20,22 @@ export interface PluginEntry {
   name: string;
   marketplace: string;
   gitCommitSha: string;
-  applyClass: ApplyClass;
   fetchUrl: string;
   originClass: "sourced";
   scope: string;
   version: string;
+}
+
+/**
+ * A deletion, recorded once and carried by the lock so it reaches the other machines.
+ * → LOG#^removal-tombstones
+ */
+export interface Deletion {
+  name: string;
+  /** ISO, stamped when the tombstone is written and never re-stamped — `sameContent` reads it. */
+  at: string;
+  /** the machine that pruned it. Provenance for the confirm screen; never compared. */
+  by: string;
 }
 
 export interface SkillRef {
@@ -42,12 +57,14 @@ export interface SkillRef {
 }
 
 export interface Lock {
-  schemaVersion: 1;
+  schemaVersion: 2;
   minWrapperVersion: string;
   generatedAt: string;
   marketplaces: MarketplaceEntry[];
   plugins: PluginEntry[];
   skills: SkillRef[];
+  /** tombstones, sorted by name. A v1 lock has none and reads as `[]`. */
+  deletions: Deletion[];
 }
 
 // --- Raw store reads (machine-specific, pre-strip). Produced by the adapter,

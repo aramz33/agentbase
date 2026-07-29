@@ -10,6 +10,7 @@ export * as forkHashing from "./fork-hashing.js";
 export * as secretScan from "./secret-scan.js";
 export * as applyPlan from "./apply-plan.js";
 export * as syncPlan from "./sync-plan.js";
+export * as tty from "./tty.js";
 export type { Bucket } from "./overlay.js";
 export type { SkillState, ForkState, FileEntry } from "./fork-hashing.js";
 export type { Hit } from "./secret-scan.js";

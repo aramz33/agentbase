@@ -48,7 +48,7 @@ test("push writes lock + bytes and pushes them", async () => {
     assert.equal(await push(quiet), 0);
 
     const lock = lockOf(sb.home);
-    assert.equal(lock.schemaVersion, 1);
+    assert.equal(lock.schemaVersion, 2);
     assert.deepEqual(
       lock.skills.map((s: { name: string }) => s.name),
       ["caveman", "humanizer", "research-lookup"],

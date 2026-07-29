@@ -79,6 +79,21 @@ export function writeSkillBytes(repoPath: string, skills: readonly SkillOnDisk[]
   }
 }
 
+/**
+ * The one path that removes bytes from the env repo. Deliberately not part of
+ * `writeSkillBytes`: that function is additive by constraint, and the reason it is additive is
+ * that an implicit delete loop once made the store mirror whichever machine pushed last.
+ *
+ * A tombstone alone would not be enough — `mergeUnion` drops a previous ref only when the
+ * bytes are gone (`repoSkills`), so leaving them behind would keep the skill re-referencable
+ * by any machine that pushes next. → LOG#^removal-tombstones
+ */
+export function removeSkillBytes(repoPath: string, names: readonly string[]): void {
+  for (const name of names) {
+    rmSync(join(repoPath, SKILLS_DIR, name), { recursive: true, force: true });
+  }
+}
+
 export interface Meta {
   schemaVersion: 1;
   /** values the overlay stripped before committing — `doctor`'s re-entry checklist. */

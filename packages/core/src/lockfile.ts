@@ -2,6 +2,7 @@
 // The lock is a MANIFEST + drift-oracle, NOT the source of truth (skills are bytes).
 // → wiki/lockfile-schema.md · LOG "sync = split by store"
 import type {
+  Deletion,
   Lock,
   LockDiff,
   DiffSection,
@@ -11,6 +12,9 @@ import type {
   SkillRef,
   StoreState,
 } from "./types.js";
+
+/** The lock format this build writes. `parse` still reads 1. */
+export const SCHEMA_VERSION = 2;
 
 export interface BuildOptions {
   /** override for deterministic tests; defaults to now (ISO). */
@@ -22,6 +26,11 @@ export interface BuildOptions {
    * `collision` on a machine with no baseline, which is the fail-closed direction.
    */
   hashOf?: (skill: SkillOnDisk) => string;
+  /**
+   * Tombstones this run is adding. `push --prune` supplies them; every other caller supplies
+   * none, and `mergeUnion` carries forward whatever the repo already held.
+   */
+  deletions?: readonly Deletion[];
 }
 
 const byName = (a: { name: string }, b: { name: string }): number =>
@@ -35,8 +44,8 @@ export function build(state: StoreState, opts: BuildOptions = {}): Lock {
   const marketplaces: MarketplaceEntry[] = state.marketplaces
     .map((m): MarketplaceEntry =>
       m.sourceKind === "github"
-        ? { name: m.name, applyClass: "git-checkout", fetchUrl: `https://github.com/${m.repo}.git` }
-        : { name: m.name, applyClass: "reclone-url@sha", fetchUrl: m.url ?? "" },
+        ? { name: m.name, fetchUrl: `https://github.com/${m.repo}.git` }
+        : { name: m.name, fetchUrl: m.url ?? "" },
     )
     .sort(byName);
 
@@ -47,7 +56,6 @@ export function build(state: StoreState, opts: BuildOptions = {}): Lock {
       name: p.name,
       marketplace: p.marketplace,
       gitCommitSha: p.gitCommitSha,
-      applyClass: "reclone-url@sha",
       fetchUrl: mktUrl.get(p.marketplace) ?? "",
       originClass: "sourced",
       scope: p.scope,
@@ -76,12 +84,13 @@ export function build(state: StoreState, opts: BuildOptions = {}): Lock {
     .sort(byName);
 
   return {
-    schemaVersion: 1,
+    schemaVersion: SCHEMA_VERSION,
     minWrapperVersion: opts.minWrapperVersion ?? "0.1.0",
     generatedAt: opts.now ?? new Date().toISOString(),
     marketplaces,
     plugins,
     skills,
+    deletions: [...(opts.deletions ?? [])].sort(byName),
   };
 }
 
@@ -100,17 +109,41 @@ export function build(state: StoreState, opts: BuildOptions = {}): Lock {
  * A `previous` skill whose bytes are no longer in the repo is dropped: a ref without bytes is
  * an entry `apply` can only skip.
  */
+/**
+ * `heldBaselines` is REQUIRED, and deliberately not defaulted: an empty set silently retires
+ * every tombstone whose skill this machine holds, which is the resurrection the tombstones
+ * exist to stop. Defaulted, `sync` — the lock's second writer — picked the unsafe value by
+ * saying nothing. A required parameter makes the compiler name every caller.
+ */
 export function mergeUnion(
   local: Lock,
   previous: Lock | undefined,
   repoSkills: ReadonlySet<string>,
+  heldBaselines: ReadonlySet<string>,
 ): Lock {
-  if (!previous) return local;
-
   const keep = <T>(mine: T[], theirs: T[], key: (t: T) => string, extra: (t: T) => boolean) => {
     const seen = new Set(mine.map(key));
     return [...mine, ...theirs.filter((t) => !seen.has(key(t)) && extra(t))];
   };
+
+  // Tombstones union first: the ones this run adds, plus everything the repo already carried.
+  // An existing `at` is never re-stamped — `sameContent` compares serialized locks, so a
+  // re-stamp would commit a lock every run and the hook path would push a no-op per session.
+  const tomb = new Map<string, Deletion>();
+  for (const d of previous?.deletions ?? []) tomb.set(d.name, d);
+  for (const d of local.deletions) if (!tomb.has(d.name)) tomb.set(d.name, d);
+
+  // A tombstoned name this machine still holds WITHOUT a baseline is not the thing that was
+  // deleted — it is new content under a reused name (re-created after a prune, or authored
+  // here and never applied). Publishing it retires the tombstone. The baseline is the whole
+  // signal: comparing the tombstone's `at` against a file mtime would compare two machines'
+  // clocks, which is exactly what newest-wins refuses to do. → LOG#^removal-tombstones
+  for (const s of local.skills) {
+    if (tomb.has(s.name) && !heldBaselines.has(s.name)) tomb.delete(s.name);
+  }
+  const buried = (s: { name: string }): boolean => !tomb.has(s.name);
+
+  if (!previous) return { ...local, deletions: [...tomb.values()].sort(byName) };
 
   return {
     ...local,
@@ -120,20 +153,32 @@ export function mergeUnion(
     plugins: keep(local.plugins, previous.plugins, pluginKey, () => true).sort((a, b) =>
       pluginKey(a).localeCompare(pluginKey(b)),
     ),
-    skills: keep(local.skills, previous.skills, (s) => s.name, (s) => repoSkills.has(s.name)).sort(
-      byName,
-    ),
+    skills: keep(
+      local.skills.filter(buried),
+      previous.skills.filter(buried),
+      (s) => s.name,
+      (s) => repoSkills.has(s.name),
+    ).sort(byName),
+    deletions: [...tomb.values()].sort(byName),
   };
 }
 
+/**
+ * Reads 1 and 2. A v1 lock carries no `deletions` and reads as none — it has to, because the
+ * live store holds one and every command reads the lock before anything can rewrite it. A
+ * hard reject would have wedged the machine at the bump with no way back through the CLI.
+ *
+ * `applyClass` on a v1 entry is simply not read: it is dropped by omission, not migrated.
+ */
 export function parse(json: string): Lock {
   const obj = JSON.parse(json) as Record<string, unknown>;
   if (!obj || typeof obj !== "object") throw new Error("lockfile.parse: not an object");
-  if (obj.schemaVersion !== 1)
+  if (obj.schemaVersion !== 1 && obj.schemaVersion !== SCHEMA_VERSION)
     throw new Error(`lockfile.parse: unsupported schemaVersion ${String(obj.schemaVersion)}`);
   for (const key of ["marketplaces", "plugins", "skills"] as const) {
     if (!Array.isArray(obj[key])) throw new Error(`lockfile.parse: missing array ${key}`);
   }
+  if (!Array.isArray(obj.deletions)) obj.deletions = [];
   return obj as unknown as Lock;
 }
 
@@ -184,7 +229,7 @@ export function diff(a: Lock, b: Lock): LockDiff {
     marketplaces: sectionDiff(
       a.marketplaces, b.marketplaces,
       (m) => m.name,
-      (x, y) => x.applyClass !== y.applyClass || x.fetchUrl !== y.fetchUrl,
+      (x, y) => x.fetchUrl !== y.fetchUrl,
     ),
     plugins: sectionDiff(
       a.plugins, b.plugins,

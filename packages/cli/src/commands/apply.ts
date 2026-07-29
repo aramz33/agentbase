@@ -16,9 +16,14 @@ import {
   type Op,
   type ResultManifest,
 } from "@agentbase/core";
+import { confirmMachine, type Ask } from "../confirm.js";
 
 export interface ApplyOptions {
   dryRun?: boolean;
+  /** carry out the lock's pending deletions on this machine. The only destructive path. */
+  prune?: boolean;
+  /** the machine's own name, scripted form of the typed confirmation. */
+  confirm?: string;
 }
 
 /**
@@ -35,6 +40,7 @@ export async function apply(
   opts: ApplyOptions = {},
   log = console.log,
   pkg: PackageRunner = packages,
+  ask?: Ask,
 ): Promise<number> {
   const paths = resolveStorePaths();
   const cfg = config.read(paths);
@@ -88,17 +94,50 @@ export async function apply(
       `pkg     ${pluginOps.length === 0 ? "nothing to do" : `${missingMkt} marketplace · ${missingPlugins} plugin`}`,
     );
 
+    // 2c. deletions another machine published, still present here. Reported on every run and
+    //     carried out on none of them: `--prune` is the only path that removes, so a hook-fired
+    //     apply stays additive whatever the lock says. → ARCHITECTURE Constraints
+    const here = new Set(store.readSkills(paths).map((s) => s.name));
+    const pending = lock.deletions.filter((d) => here.has(d.name));
+    if (pending.length > 0) {
+      log(
+        `prune   ${pending.length} pending${opts.prune ? "" : " — remove them with: agentbase apply --prune"}`,
+      );
+    }
+
     if (opts.dryRun) {
       if (ops.length > 0) log(applyPlan.render(ops));
       for (const o of pluginOps) log(`+ ${o.kind.padEnd(11)} ${o.name}`);
-      return ops.length + pluginOps.length > 0 ? ExitCode.Drift : ExitCode.Clean;
+      for (const d of pending) log(`- skill       ${d.name}  (deleted on ${d.by})`);
+      return ops.length + pluginOps.length + pending.length > 0 ? ExitCode.Drift : ExitCode.Clean;
+    }
+
+    // Confirmed before any write, and a refusal abandons the whole run rather than silently
+    // doing the additive half: `apply --prune` was asked for as one action.
+    const pruning: string[] = [];
+    if (opts.prune && pending.length > 0) {
+      for (const d of pending) log(`        - ${d.name}  (deleted on ${d.by})`);
+      if (!(await confirmMachine(cfg.machineId, opts.confirm, ask))) {
+        process.stderr.write("not confirmed — nothing was removed and nothing was applied\n");
+        return ExitCode.Conflict;
+      }
+      for (const d of pending) {
+        store.removeSkill(d.name, paths);
+        pruning.push(d.name);
+      }
     }
 
     // 3. execute the writes
     const next: ResultManifest = {
       schemaVersion: 1,
       appliedAt: new Date().toISOString(),
-      lastApplied: { ...baselines },
+      // A pruned skill loses its baseline with its bytes. Keeping it would say "apply put this
+      // here" about a directory that no longer exists — which reads as `forked` the moment the
+      // name is ever reused, and re-creating a deleted skill is exactly what retires its
+      // tombstone. → lockfile.mergeUnion
+      lastApplied: Object.fromEntries(
+        Object.entries(baselines).filter(([name]) => !pruning.includes(name)),
+      ),
       failed: [],
     };
     const flagged: string[] = [];

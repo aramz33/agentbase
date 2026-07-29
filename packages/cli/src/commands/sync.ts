@@ -20,6 +20,7 @@ import {
   config,
   manifest,
   mutex,
+  tty,
   type Conflict,
   type Publishable,
   type Side,
@@ -38,6 +39,18 @@ export async function sync(opts: SyncOptions = {}, log = console.log, ask?: Ask)
   if (!cfg) {
     process.stderr.write("not initialised on this machine — run: agentbase init --repo <url>\n");
     return ExitCode.Error;
+  }
+
+  // Refused here, before the mutex and before a single byte moves. Whether this run would have
+  // reached a prompt is not knowable until the plan exists, and a guard that only fires on the
+  // runs that happen to conflict is the exact shape of the bug it replaces: silent for weeks,
+  // then a false clean on the one session that mattered. `--newest` is the unattended
+  // invocation, and it is the only one. → LOG 2026-07-28
+  if (!opts.newest && !ask && !tty.isInteractive()) {
+    process.stderr.write(
+      "sync needs a terminal — rerun it in one, or use --newest for an unattended run\n",
+    );
+    return ExitCode.Conflict;
   }
 
   return mutex.withLock(paths.mutexPath, async () => {
@@ -67,6 +80,10 @@ export async function sync(opts: SyncOptions = {}, log = console.log, ask?: Ask)
       refs: lock.skills,
       local,
       bucketOf: store.classifySkillDir,
+      // A tombstoned skill is absent from `refs`, so it would otherwise read as "exists only
+      // here" and land in the publish list — undoing a deletion through the one command that
+      // never says the word. → LOG#^removal-tombstones
+      deleted: new Set(lock.deletions.map((d) => d.name)),
     });
 
     const idle = plan.conflicts.length === 0 && plan.publish.length === 0;
@@ -152,10 +169,13 @@ export async function sync(opts: SyncOptions = {}, log = console.log, ask?: Ask)
           );
           return ExitCode.SecretBlocked;
         }
+        // `sync` is the lock's second writer, so it owes the same baseline set `push` does:
+        // without it every tombstone whose skill this machine still holds is retired here.
         const merged = lockfile.mergeUnion(
           lockfile.build({ skills: outgoing, plugins: [], marketplaces: [] }, { hashOf: (s) => store.hashSkillDir(s.dir) }),
           lock,
           new Set(repo.listSkills(cfg.repoPath)),
+          new Set(Object.keys(baselines)),
         );
         repo.writeLock(cfg.repoPath, lockfile.serialize(merged));
         for (const s of outgoing) next.lastApplied[s.name] = store.hashSkillDir(s.dir);
