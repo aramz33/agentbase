@@ -172,9 +172,22 @@ export async function push(
     //    Still a local read: `aheadBehind` reads the tracking ref, so an idle machine that
     //    genuinely has nothing to send never touches the network — this runs from SessionEnd.
     //    → LOG 2026-07-28
+    // Every surviving tombstone whose skill is absent here — NOT this run's `deletions`. A push
+    // that spent its retry budget commits the tombstone locally, so the next run recomputes
+    // `gone` as empty (the ref is no longer in the local `previous`) and the baseline would
+    // never be dropped: the name stays suppressed forever, the exact mechanism tombstones exist
+    // to avoid. Still present here = still ours, so its baseline stays and keeps suppressing it.
+    const forgettable = [...buried.keys()].filter((name) => !store.skillPresent(name, paths));
+
     const committed = await git.commitAll(cfg.repoPath, `sync: ${cfg.machineId}`);
     const divergence = await git.aheadBehind(cfg.repoPath);
     if (!committed && divergence !== undefined && divergence.ahead === 0) {
+      // Forgotten HERE too, and this is the only exit an idle machine ever takes. `ahead === 0`
+      // means origin already carries every tombstone this run knows about, so the baselines they
+      // bury are as published as they will ever be. Left to the retry loop, a machine with
+      // nothing else to send never forgot anything — and a stale baseline is what makes
+      // `apply --prune` mistake freshly authored content for the skill that was deleted.
+      forgetBaselines(paths, forgettable);
       log("push    nothing to commit — already in sync");
       return ExitCode.Clean;
     }
@@ -183,16 +196,7 @@ export async function push(
       const result = await git.push(cfg.repoPath);
       if (result.code === 0) {
         log(`push    origin ${await git.head(cfg.repoPath)}`);
-        // Every surviving tombstone whose skill is absent here — NOT this run's `deletions`.
-        // A push that spent its retry budget commits the tombstone locally, so the next run
-        // recomputes `gone` as empty (the ref is no longer in the local `previous`) and the
-        // baseline was never dropped: the name stayed suppressed forever, which is the exact
-        // mechanism the tombstones exist to avoid. Still present here = still ours, so the
-        // baseline stays and the tombstone keeps suppressing it.
-        forgetBaselines(
-          paths,
-          [...buried.keys()].filter((name) => !store.skillPresent(name, paths)),
-        );
+        forgetBaselines(paths, forgettable);
         return ExitCode.Clean;
       }
       const rebased = await git.pullRebase(cfg.repoPath);

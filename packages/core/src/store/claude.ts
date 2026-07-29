@@ -279,12 +279,16 @@ export function readMarketplaceDirs(paths: StorePaths): string[] {
  */
 export function removeSkill(name: string, paths: StorePaths): "removed" | "skipped" {
   const link = inspectLink(name, paths);
-  // Anything that is neither our own link nor nothing at all belongs to someone else: a real
-  // dir, a link pointing elsewhere. Dropping the store dir under it would leave the skill live
-  // in `~/.claude` while apply reported it gone, and `doctor` would still say `ok`. Leaving the
-  // bytes is defensible; claiming the removal is not. → LOG#^review-block-on-removal
-  if (link !== "ok" && link !== "missing") return "skipped";
-  if (link === "ok") {
+  // EXACTLY what `ensureSymlink` refuses to overwrite, and for the same reason: those three are
+  // someone else's artifact, so dropping the store dir under one would leave the skill live in
+  // `~/.claude` while apply reported it gone and `doctor` still said `ok`. Leaving the bytes is
+  // defensible; claiming the removal is not.
+  //
+  // `stale` and `copy` are NOT in that set — apply's own writer replaces both, so they are ours
+  // to remove. Skipping them buried the name on this machine forever: no ref left to publish,
+  // and `apply --prune` refusing it on every later run. → LOG#^review-block-on-removal
+  if (link === "foreign" || link === "divergent" || link === "dangling") return "skipped";
+  if (link !== "missing") {
     rmSync(join(paths.claudeSkills, name), { recursive: true, force: true });
   }
   rmSync(join(paths.agentsSkills, name), { recursive: true, force: true });
