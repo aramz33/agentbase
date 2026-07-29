@@ -121,10 +121,15 @@ export async function push(
       previous?.deletions,
       heldBaselines,
     );
-    repo.writeSkillBytes(cfg.repoPath, shared.filter((s) => !buried.has(s.name)));
+    repo.writeSkillBytes(cfg.repoPath, shared);
     // Before `listSkills`, so the two removal mechanisms agree in one pass: the bytes are gone,
     // therefore `mergeUnion` drops the previous ref for exactly the same reason the tombstone
     // does. Leaving them would keep the skill re-referencable by whoever pushes next.
+    //
+    // Over EVERY surviving tombstone, not just the ones this run adds — that is what stops a
+    // machine which still holds a pruned skill from re-uploading it on an ordinary push, and it
+    // also sweeps bytes an earlier run leaked. Filtering `shared` above would be a second way to
+    // say the same thing: net-identical tree, one more line, and nothing able to witness it.
     repo.removeSkillBytes(cfg.repoPath, [...buried.keys()]);
 
     // The write above is additive, so the repo may hold skills this machine never had. Union

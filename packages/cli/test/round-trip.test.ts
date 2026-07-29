@@ -460,7 +460,11 @@ test("H1 — a plain push from a machine that still holds a pruned skill restore
   }
 });
 
-test("H2 — one removal throwing does not strand the baselines of the ones that worked", async () => {
+// root ignores mode bits, so the forced EACCES below simply succeeds and the test would fail
+// against CORRECT code. CI runs unprivileged; a container or self-hosted runner may not.
+const asRoot = process.getuid?.() === 0;
+
+test("H2 — one removal throwing does not strand the baselines of the ones that worked", { skip: asRoot }, async () => {
   const sb = sandbox();
   let locked: string | undefined;
   try {
@@ -483,38 +487,69 @@ test("H2 — one removal throwing does not strand the baselines of the ones that
     }
     await push(quiet, { prune: true, confirm: machineId(sb.home) });
 
-    // a read-only skill dir is EACCES on its own contents — the shape of EPERM/EBUSY/a foreign
-    // mount. Only this one fails; the store dir stays writable so the other removal lands.
+    // A read-only skill dir is EACCES on its own contents — the shape of EPERM/EBUSY/a foreign
+    // mount. It must be the one attempted SECOND: the defect is what an earlier, SUCCESSFUL
+    // removal leaves behind when a later one escapes, so locking the first skill witnesses
+    // nothing (unwrapped, apply simply rejects before removing anything at all).
     useHome(b);
-    locked = skillDir(b, "caveman");
+    const r = recorder();
+    locked = skillDir(b, "humanizer");
     chmodSync(locked, 0o500);
-    const code = await apply({ prune: true, confirm: machineId(b) }, quiet, noPackages);
+    let threw = false;
+    let code: number | undefined;
+    try {
+      code = await apply({ prune: true, confirm: machineId(b) }, r.log, noPackages);
+    } catch {
+      threw = true; // the unwrapped behaviour — the invariant below must hold either way
+    }
     chmodSync(locked, 0o700);
     locked = undefined;
 
-    assert.equal(code, ExitCode.Drift, "a failed removal reported as a clean run");
+    // The order above is load-bearing and comes from `mergeUnion` sorting `deletions` byName.
+    // Pinned, because a serialization change would silently turn this test back into a no-op.
+    assert.deepEqual(
+      r.lines.filter((l) => l.trim().startsWith("- ")).map((l) => l.trim().split(/\s+/)[1]),
+      ["caveman", "humanizer"],
+      "the failing removal is no longer the second one — this test proves nothing",
+    );
+
     const held = JSON.parse(readFileSync(join(b, ".agentbase", "result-manifest.json"), "utf8")) as {
       lastApplied: Record<string, string>;
       failed: { name: string }[];
     };
 
-    // the one that worked: bytes AND baseline both gone, together
-    assert.ok(!existsSync(skillDir(b, "humanizer")), "the removal that could land did not");
+    // THE invariant, and it must hold whether apply returned or threw: the removal that landed
+    // took its baseline with it. Left behind, that baseline names bytes that are gone — the name
+    // can never be republished, and no command can even see it: `readDestination` skips absent
+    // names. Recovering meant hand-editing `result-manifest.json`.
+    assert.ok(!existsSync(skillDir(b, "caveman")), "the removal that could land did not");
     assert.equal(
-      held.lastApplied.humanizer,
+      held.lastApplied.caveman,
       undefined,
       "a baseline outlived its bytes — the name can never be republished",
     );
+    assert.equal(threw, false, "the removal escaped through the mutex instead of being reported");
+    assert.equal(code, ExitCode.Drift, "a failed removal reported as a clean run");
 
     // the one that threw: bytes AND baseline both kept, and it is reported rather than silent.
     // The `~/.claude` link does NOT survive — `removeSkill` unlinks it before touching the store,
     // deliberately, so the name keeps matching `pending` and a retry still finds it. Until that
     // retry the skill is on disk and invisible to Claude Code, which is the honest cost of
     // making the prune resumable rather than stranding a dangling link outside `pending`.
-    assert.ok(existsSync(join(skillDir(b, "caveman"), "SKILL.md")), "it destroyed what it could not");
-    assert.ok(!existsSync(claudeLink(b, "caveman")), "the unlink is what makes the retry work");
-    assert.ok(held.lastApplied.caveman !== undefined, "the baseline went while the bytes stayed");
-    assert.ok(held.failed.some((f) => f.name === "caveman"), "a failed removal went unrecorded");
+    assert.ok(
+      existsSync(join(skillDir(b, "humanizer"), "SKILL.md")),
+      "it destroyed what it could not",
+    );
+    assert.ok(!existsSync(claudeLink(b, "humanizer")), "the unlink is what makes the retry work");
+    assert.ok(held.lastApplied.humanizer !== undefined, "the baseline went while the bytes stayed");
+    assert.ok(held.failed.some((f) => f.name === "humanizer"), "a failed removal went unrecorded");
+
+    // and it resumes: the reason the link goes first is that the name still matches `pending`
+    assert.equal(
+      await apply({ prune: true, confirm: machineId(b) }, quiet, noPackages),
+      ExitCode.Clean,
+    );
+    assert.ok(!existsSync(skillDir(b, "humanizer")), "the retry could not finish the removal");
   } finally {
     if (locked) chmodSync(locked, 0o700);
     sb.cleanup();
@@ -716,6 +751,78 @@ test("C3 — an unreadable store is not a deletion: no baseline is forgotten bli
       !publishes(sb.remote, "caveman"),
       "a blind forget retired the tombstone and republished a deliberate deletion",
     );
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("C1 — the receiving half too: a symlinked skill is prunable, not silently skipped", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+
+    const b = secondHome(sb);
+    await init({ repo: sb.remote }, quiet);
+    await apply({}, quiet, noPackages);
+
+    useHome(sb.home);
+    await apply({}, quiet, noPackages);
+    rmSync(skillDir(sb.home, "caveman"), { recursive: true, force: true });
+    await push(quiet, { prune: true, confirm: machineId(sb.home) });
+
+    // C1's push half stops a live symlinked skill being tombstoned; this is the other direction.
+    // Filtering `pending` through `readSkills` made a symlinked entry invisible, so the deletion
+    // could be neither carried out nor reported — the tombstone stayed pending forever on the
+    // one machine shaped the way ~/.claude actually is.
+    useHome(b);
+    await apply({}, quiet, noPackages);
+    symlinkify(b, "caveman");
+
+    const r = recorder();
+    assert.equal(
+      await apply({ prune: true, confirm: machineId(b) }, r.log, noPackages),
+      ExitCode.Clean,
+    );
+    assert.ok(
+      r.lines.some((l) => l.trim().startsWith("- caveman")),
+      `a pending removal went unreported on a symlinked entry: ${r.lines.join(" | ")}`,
+    );
+    assert.ok(!existsSync(skillDir(b, "caveman")), "the symlinked entry was never removed");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("L — --json carries the pending removal, and drops it from what push would publish", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+
+    const b = secondHome(sb);
+    await init({ repo: sb.remote }, quiet);
+    await apply({}, quiet, noPackages);
+
+    useHome(sb.home);
+    await apply({}, quiet, noPackages);
+    rmSync(skillDir(sb.home, "caveman"), { recursive: true, force: true });
+    await push(quiet, { prune: true, confirm: machineId(sb.home) });
+
+    useHome(b);
+    await apply({}, quiet, noPackages);
+    const r = recorder();
+    assert.equal(await status({ json: true }, r.log), ExitCode.Drift);
+    const out = JSON.parse(r.lines.join("\n")) as {
+      clean: boolean;
+      push: { skills: string[] };
+      pending: { deletions: { name: string; by: string }[] };
+    };
+    assert.equal(out.clean, false, "a pending removal reported as a clean store");
+    assert.deepEqual(out.pending.deletions.map((d) => d.name), ["caveman"]);
+    assert.ok(!out.push.skills.includes("caveman"), "--json still offered to publish a dead skill");
   } finally {
     sb.cleanup();
   }
