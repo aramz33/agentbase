@@ -115,6 +115,39 @@ export function build(state: StoreState, opts: BuildOptions = {}): Lock {
  * exist to stop. Defaulted, `sync` — the lock's second writer — picked the unsafe value by
  * saying nothing. A required parameter makes the compiler name every caller.
  */
+/**
+ * The tombstones that survive this run — the union, less the ones re-creation retires.
+ *
+ * Split out of `mergeUnion` because it reads NO repo state: `push` has to know which names are
+ * buried *before* it writes skill bytes (or it re-uploads what a tombstone merely conceals),
+ * and it cannot reorder `mergeUnion` earlier to find out — `repoSkills` there is deliberately a
+ * post-write read. Same map, two callers, so the two can never disagree.
+ * → LOG#^review-block-on-removal
+ */
+export function tombstones(
+  localSkillNames: readonly string[],
+  localDeletions: readonly Deletion[],
+  previousDeletions: readonly Deletion[] | undefined,
+  heldBaselines: ReadonlySet<string>,
+): Map<string, Deletion> {
+  // Union first: the ones this run adds, plus everything the repo already carried. An existing
+  // `at` is never re-stamped — `sameContent` compares serialized locks, so a re-stamp would
+  // commit a lock every run and the hook path would push a no-op per session.
+  const tomb = new Map<string, Deletion>();
+  for (const d of previousDeletions ?? []) tomb.set(d.name, d);
+  for (const d of localDeletions) if (!tomb.has(d.name)) tomb.set(d.name, d);
+
+  // A tombstoned name this machine still holds WITHOUT a baseline is not the thing that was
+  // deleted — it is new content under a reused name (re-created after a prune, or authored
+  // here and never applied). Publishing it retires the tombstone. The baseline is the whole
+  // signal: comparing the tombstone's `at` against a file mtime would compare two machines'
+  // clocks, which is exactly what newest-wins refuses to do. → LOG#^removal-tombstones
+  for (const name of localSkillNames) {
+    if (tomb.has(name) && !heldBaselines.has(name)) tomb.delete(name);
+  }
+  return tomb;
+}
+
 export function mergeUnion(
   local: Lock,
   previous: Lock | undefined,
@@ -126,21 +159,12 @@ export function mergeUnion(
     return [...mine, ...theirs.filter((t) => !seen.has(key(t)) && extra(t))];
   };
 
-  // Tombstones union first: the ones this run adds, plus everything the repo already carried.
-  // An existing `at` is never re-stamped — `sameContent` compares serialized locks, so a
-  // re-stamp would commit a lock every run and the hook path would push a no-op per session.
-  const tomb = new Map<string, Deletion>();
-  for (const d of previous?.deletions ?? []) tomb.set(d.name, d);
-  for (const d of local.deletions) if (!tomb.has(d.name)) tomb.set(d.name, d);
-
-  // A tombstoned name this machine still holds WITHOUT a baseline is not the thing that was
-  // deleted — it is new content under a reused name (re-created after a prune, or authored
-  // here and never applied). Publishing it retires the tombstone. The baseline is the whole
-  // signal: comparing the tombstone's `at` against a file mtime would compare two machines'
-  // clocks, which is exactly what newest-wins refuses to do. → LOG#^removal-tombstones
-  for (const s of local.skills) {
-    if (tomb.has(s.name) && !heldBaselines.has(s.name)) tomb.delete(s.name);
-  }
+  const tomb = tombstones(
+    local.skills.map((s) => s.name),
+    local.deletions,
+    previous?.deletions,
+    heldBaselines,
+  );
   const buried = (s: { name: string }): boolean => !tomb.has(s.name);
 
   if (!previous) return { ...local, deletions: [...tomb.values()].sort(byName) };

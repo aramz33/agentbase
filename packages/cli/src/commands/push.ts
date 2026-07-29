@@ -76,10 +76,25 @@ export async function push(
     const previous = previousRaw !== undefined ? lockfile.parse(previousRaw) : undefined;
     const baselines = manifest.baselines(paths);
     const heldBaselines = new Set(Object.keys(baselines));
-    const onDisk = new Set(state.skills.map((s) => s.name));
-    const gone = (previous?.skills ?? [])
-      .map((s) => s.name)
-      .filter((name) => !onDisk.has(name) && heldBaselines.has(name));
+    //    Presence is `store.skillPresent`, NOT the enumeration `state.skills` came from:
+    //    `readSkills` filters on `isDirectory()`, so a symlinked store entry read as deleted and
+    //    this line tombstoned a skill that is still here. → LOG#^review-block-on-removal
+    //
+    //    Two guards on the absence itself, and this is the line that most needs them: `gone`
+    //    CREATES tombstones — the confirm screen, `removeSkillBytes`, and the refs `mergeUnion`
+    //    drops all read from it, so a false absence here is published to every machine as a
+    //    deletion. `forgettable` below carried the store-readable guard from the day it was
+    //    written; this line, which does strictly more damage, did not. → LOG#^prune-blind-absence
+    const gone = store.storeReadable(paths)
+      ? (previous?.skills ?? [])
+          .map((s) => s.name)
+          .filter(
+            (name) =>
+              store.absenceIsKnowable(name, paths) &&
+              !store.skillPresent(name, paths) &&
+              heldBaselines.has(name),
+          )
+      : [];
 
     let deletions: Deletion[] = [];
     if (gone.length > 0 && !opts.prune) {
@@ -109,11 +124,26 @@ export async function push(
     //    `generatedAt` alone would otherwise make every run a commit (SessionEnd fires a
     //    push per session, so that is a junk commit per session).
     repo.ensureSkeleton(cfg.repoPath);
+    // Every surviving tombstone, not just the ones this run adds. A machine that still holds a
+    // pruned skill re-uploaded its bytes on the next ORDINARY push — the ref stayed hidden, so
+    // the repo silently accumulated files the tombstone merely concealed, including whatever was
+    // pruned *because* it should not be shared. → LOG#^review-block-on-removal
+    const buried = lockfile.tombstones(
+      shared.map((s) => s.name),
+      deletions,
+      previous?.deletions,
+      heldBaselines,
+    );
     repo.writeSkillBytes(cfg.repoPath, shared);
     // Before `listSkills`, so the two removal mechanisms agree in one pass: the bytes are gone,
     // therefore `mergeUnion` drops the previous ref for exactly the same reason the tombstone
     // does. Leaving them would keep the skill re-referencable by whoever pushes next.
-    repo.removeSkillBytes(cfg.repoPath, deletions.map((d) => d.name));
+    //
+    // Over EVERY surviving tombstone, not just the ones this run adds — that is what stops a
+    // machine which still holds a pruned skill from re-uploading it on an ordinary push, and it
+    // also sweeps bytes an earlier run leaked. Filtering `shared` above would be a second way to
+    // say the same thing: net-identical tree, one more line, and nothing able to witness it.
+    repo.removeSkillBytes(cfg.repoPath, [...buried.keys()]);
 
     // The write above is additive, so the repo may hold skills this machine never had. Union
     // the lock over them or they stay as bytes no device can see. → lockfile.mergeUnion
@@ -160,9 +190,28 @@ export async function push(
     //    Still a local read: `aheadBehind` reads the tracking ref, so an idle machine that
     //    genuinely has nothing to send never touches the network — this runs from SessionEnd.
     //    → LOG 2026-07-28
+    // Every surviving tombstone whose skill is absent here — NOT this run's `deletions`. A push
+    // that spent its retry budget commits the tombstone locally, so the next run recomputes
+    // `gone` as empty (the ref is no longer in the local `previous`) and the baseline would
+    // never be dropped: the name stays suppressed forever, the exact mechanism tombstones exist
+    // to avoid. Still present here = still ours, so its baseline stays and keeps suppressing it.
+    // Guarded on the store being readable: with the root gone every name reads as absent, so an
+    // idle push would drop EVERY buried baseline at once — and a baseline this machine still
+    // needs is what keeps a tombstone suppressing a skill it still holds. Restore the volume and
+    // the next push retires those tombstones, republishing what was deliberately deleted.
+    const forgettable = store.storeReadable(paths)
+      ? [...buried.keys()].filter((name) => !store.skillPresent(name, paths))
+      : [];
+
     const committed = await git.commitAll(cfg.repoPath, `sync: ${cfg.machineId}`);
     const divergence = await git.aheadBehind(cfg.repoPath);
     if (!committed && divergence !== undefined && divergence.ahead === 0) {
+      // Forgotten HERE too, and this is the only exit an idle machine ever takes. `ahead === 0`
+      // means origin already carries every tombstone this run knows about, so the baselines they
+      // bury are as published as they will ever be. Left to the retry loop, a machine with
+      // nothing else to send never forgot anything — and a stale baseline is what makes
+      // `apply --prune` mistake freshly authored content for the skill that was deleted.
+      forgetBaselines(paths, forgettable);
       log("push    nothing to commit — already in sync");
       return ExitCode.Clean;
     }
@@ -171,7 +220,7 @@ export async function push(
       const result = await git.push(cfg.repoPath);
       if (result.code === 0) {
         log(`push    origin ${await git.head(cfg.repoPath)}`);
-        forgetBaselines(paths, deletions.map((d) => d.name));
+        forgetBaselines(paths, forgettable);
         return ExitCode.Clean;
       }
       const rebased = await git.pullRebase(cfg.repoPath);

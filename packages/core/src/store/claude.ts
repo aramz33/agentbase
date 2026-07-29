@@ -105,12 +105,57 @@ export function hashSkillDir(dir: string): string {
 }
 
 /**
+ * Is this skill in the store — whatever kind of entry it is?
+ *
+ * `existsSync` follows links deliberately. `readSkills` filters on `isDirectory()`, which a
+ * symlinked entry answers false to; that is right for *enumeration* (it mirrors what `push`
+ * would carry) and wrong for every question of the shape "is it still there", because that
+ * answer decides whether a name gets tombstoned. Asking `readSkills` cost us both directions
+ * at once: `push --prune` tombstoned a live symlinked skill and dropped its bytes, while
+ * `apply --prune` could neither remove nor report the same one. → LOG#^review-block-on-removal
+ */
+export function skillPresent(name: string, paths: StorePaths): boolean {
+  return existsSync(join(paths.agentsSkills, name));
+}
+
+/**
+ * Can an absence be believed at all right now?
+ *
+ * With the store root gone — unmounted volume, a `~/.agents` on external media, a move in
+ * progress — `skillPresent` answers false for every name in the lock, and a caller that reads
+ * that as "the user deleted these" acts on a store it cannot see. `readSkills` already returns
+ * `[]` in the same situation, so nothing else notices either. An unknown absence is not a
+ * deletion, the same way an unknown divergence is not a clean one. → LOG#^round-trip-net-branch
+ */
+export function storeReadable(paths: StorePaths): boolean {
+  return existsSync(paths.agentsSkills);
+}
+
+/**
+ * The same question one name down: can THIS name's absence be believed?
+ *
+ * `storeReadable` only catches the whole root going away. A single skill that is a symlink onto
+ * external media — the Obsidian-vault case `inspectLink` documents below — reads `skillPresent`
+ * false the moment its target is unreachable, while the root is perfectly readable. `push` then
+ * tombstones that one name and deletes its bytes everywhere, over a volume that was merely
+ * unmounted. An unknown absence is not a deletion, at either scale.
+ *
+ * Only `push` asks: it is the side that CREATES tombstones. `apply --prune` and `status` require
+ * presence before they remove, so a dangling link makes them skip — the safe direction already.
+ */
+export function absenceIsKnowable(name: string, paths: StorePaths): boolean {
+  const p = join(paths.agentsSkills, name);
+  // no entry at all → really gone · entry whose target resolves → present · dangling → unknown
+  return lstatSync(p, { throwIfNoEntry: false }) === undefined || existsSync(p);
+}
+
+/**
  * The planner's destination half: what this machine holds for everything the lock names.
  *
  * One reading, three callers. `apply`, `status` and `sync` each grew their own copy of this
  * loop and they had already diverged — `status` filtered through `readSkills`, whose
  * `isDirectory()` answers false for a symlinked store entry, so the same store produced a
- * different plan depending on which command asked. Presence is `existsSync`: a skill that is
+ * different plan depending on which command asked. Presence is `skillPresent`: a skill that is
  * there is there, whatever kind of entry it is.
  *
  * `knownHashes` exists for `status` alone, which hashes the whole store once for three
@@ -125,7 +170,7 @@ export function readDestination(
   const dest = new Map<string, DestinationSkill>();
   for (const ref of refs) {
     const dir = join(paths.agentsSkills, ref.name);
-    if (!existsSync(dir)) continue; // absent → the planner installs
+    if (!skillPresent(ref.name, paths)) continue; // absent → the planner installs
     dest.set(ref.name, {
       diskHash: knownHashes?.get(ref.name) ?? hashSkillDir(dir),
       lastAppliedHash: baselines[ref.name],
@@ -263,11 +308,22 @@ export function readMarketplaceDirs(paths: StorePaths): string[] {
  * either — it leaves the link dangling and `doctor` reports it, which is the same treatment
  * apply already gives that case rather than repairing someone else's artifact.
  */
-export function removeSkill(name: string, paths: StorePaths): void {
-  if (inspectLink(name, paths) === "ok") {
+export function removeSkill(name: string, paths: StorePaths): "removed" | "skipped" {
+  const link = inspectLink(name, paths);
+  // EXACTLY what `ensureSymlink` refuses to overwrite, and for the same reason: those three are
+  // someone else's artifact, so dropping the store dir under one would leave the skill live in
+  // `~/.claude` while apply reported it gone and `doctor` still said `ok`. Leaving the bytes is
+  // defensible; claiming the removal is not.
+  //
+  // `stale` and `copy` are NOT in that set — apply's own writer replaces both, so they are ours
+  // to remove. Skipping them buried the name on this machine forever: no ref left to publish,
+  // and `apply --prune` refusing it on every later run. → LOG#^review-block-on-removal
+  if (link === "foreign" || link === "divergent" || link === "dangling") return "skipped";
+  if (link !== "missing") {
     rmSync(join(paths.claudeSkills, name), { recursive: true, force: true });
   }
   rmSync(join(paths.agentsSkills, name), { recursive: true, force: true });
+  return "removed";
 }
 
 export function readState(paths: StorePaths): StoreState {
