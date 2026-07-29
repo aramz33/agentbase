@@ -97,8 +97,15 @@ export async function apply(
     // 2c. deletions another machine published, still present here. Reported on every run and
     //     carried out on none of them: `--prune` is the only path that removes, so a hook-fired
     //     apply stays additive whatever the lock says. → ARCHITECTURE Constraints
-    const here = new Set(store.readSkills(paths).map((s) => s.name));
-    const pending = lock.deletions.filter((d) => here.has(d.name));
+    //     Two filters, both load-bearing. Presence is `store.skillPresent`, not `readSkills`,
+    //     whose `isDirectory()` answers false for a symlinked entry — such a skill could be
+    //     neither removed nor reported. And a name held WITHOUT a baseline is not the thing that
+    //     was deleted, it is new content under a reused name: the rule `mergeUnion` already
+    //     applies at push time, so `apply --prune` destroyed exactly what `push` would have
+    //     republished. → LOG#^review-block-on-removal
+    const pending = lock.deletions.filter(
+      (d) => store.skillPresent(d.name, paths) && baselines[d.name] !== undefined,
+    );
     if (pending.length > 0) {
       log(
         `prune   ${pending.length} pending${opts.prune ? "" : " — remove them with: agentbase apply --prune"}`,
@@ -115,15 +122,26 @@ export async function apply(
     // Confirmed before any write, and a refusal abandons the whole run rather than silently
     // doing the additive half: `apply --prune` was asked for as one action.
     const pruning: string[] = [];
+    const pruneFlagged: string[] = [];
+    const pruneFailed: { name: string; error: string }[] = [];
     if (opts.prune && pending.length > 0) {
       for (const d of pending) log(`        - ${d.name}  (deleted on ${d.by})`);
       if (!(await confirmMachine(cfg.machineId, opts.confirm, ask))) {
         process.stderr.write("not confirmed — nothing was removed and nothing was applied\n");
         return ExitCode.Conflict;
       }
+      // Wrapped like every other write in this file. Unwrapped, an `rmSync` throw mid-loop
+      // (EPERM, EBUSY, a foreign mount) escaped through the mutex before the manifest was
+      // written, leaving the bytes gone and the baselines still naming them: unrepublishable,
+      // and invisible to every command because `readDestination` skips absent names. Only a
+      // hand-edit of `result-manifest.json` got out of it. → LOG#^review-block-on-removal
       for (const d of pending) {
-        store.removeSkill(d.name, paths);
-        pruning.push(d.name);
+        try {
+          if (store.removeSkill(d.name, paths) === "removed") pruning.push(d.name);
+          else pruneFlagged.push(`! skip    ${d.name}  (~/.claude entry is not ours — left alone)`);
+        } catch (e) {
+          pruneFailed.push({ name: d.name, error: (e as Error).message });
+        }
       }
     }
 
@@ -138,9 +156,12 @@ export async function apply(
       lastApplied: Object.fromEntries(
         Object.entries(baselines).filter(([name]) => !pruning.includes(name)),
       ),
-      failed: [],
+      failed: [...pruneFailed],
     };
-    const flagged: string[] = [];
+    // Before the write loop, not only at the end of it: the removals are already on disk, so
+    // any later throw must not be able to strand a baseline that outlived its bytes.
+    if (pruning.length > 0) manifest.write(paths, next);
+    const flagged: string[] = [...pruneFlagged];
     let written = 0;
 
     const hashOf = new Map(lock.skills.map((s) => [s.name, s.skillFolderHash]));

@@ -4,13 +4,22 @@
 // → wiki/dev-setup.md, "the union push proving itself"
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { ExitCode } from "@agentbase/core";
 import { init } from "../src/commands/init.js";
 import { sync } from "../src/commands/sync.js";
 import { push } from "../src/commands/push.js";
 import { apply } from "../src/commands/apply.js";
+import { status } from "../src/commands/status.js";
 import {
   sandbox,
   seedStore,
@@ -18,6 +27,8 @@ import {
   useHome,
   remoteFile,
   remoteFiles,
+  rejectPushes,
+  allowPushes,
   answers,
   quiet,
   recorder,
@@ -281,11 +292,301 @@ test("a destructive path with no confirm and no terminal refuses, both direction
     assert.equal(await push(quiet, { prune: true }), ExitCode.Conflict);
     assert.ok(publishes(sb.remote, "caveman"), "an unconfirmed push still published the deletion");
 
-    // and the receiving half, on a machine that has a pending tombstone
+    // ---- the receiving half needs a machine that holds the skill WITH its baseline. Recreating
+    // the name by hand will not do: no baseline means new content, which `apply --prune` is
+    // required to leave alone, so there would be nothing left to refuse and the exit code would
+    // say "refused" for the wrong reason. B applies first, then A publishes the deletion.
+    const b = secondHome(sb);
+    await init({ repo: sb.remote }, quiet);
+    assert.equal(await apply({}, quiet, noPackages), ExitCode.Clean);
+
+    useHome(sb.home);
     assert.equal(await push(quiet, { prune: true, confirm: machineId(sb.home) }), ExitCode.Clean);
-    writeSkill(sb.home, "caveman", "# back by hand, so there is something to refuse to remove\n");
+
+    useHome(b);
     assert.equal(await apply({ prune: true }, quiet, noPackages), ExitCode.Conflict);
-    assert.ok(existsSync(join(skillDir(sb.home, "caveman"), "SKILL.md")), "it removed anyway");
+    assert.ok(existsSync(join(skillDir(b, "caveman"), "SKILL.md")), "it removed anyway");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+/**
+ * The seven defects two reviewers found on `main` AFTER the removal model merged, each with the
+ * case nobody had written. 159 green tests, two green bots and a round of mutation checks all
+ * passed over three data-loss paths, so every test below is a regression, not a feature.
+ * → LOG#^review-block-on-removal
+ */
+
+function claudeLink(home: string, name: string): string {
+  return join(home, ".claude", "skills", name);
+}
+
+/** Replace a store entry with a symlink to an identical dir elsewhere — the shape A really uses. */
+function symlinkify(home: string, name: string): void {
+  const real = join(home, "elsewhere", name);
+  mkdirSync(real, { recursive: true });
+  writeFileSync(join(real, "SKILL.md"), readFileSync(join(skillDir(home, name), "SKILL.md")));
+  rmSync(skillDir(home, name), { recursive: true, force: true });
+  symlinkSync(real, skillDir(home, name));
+}
+
+test("C1 — a symlinked skill is never tombstoned: presence is not enumeration", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+    await apply({}, quiet, noPackages);
+
+    // `readSkills` filters on isDirectory(), which is lstat-based and answers false for a
+    // symlink, so a skill that is still here read as deleted — and `--prune` believed it.
+    symlinkify(sb.home, "caveman");
+
+    assert.equal(await push(quiet, { prune: true, confirm: machineId(sb.home) }), ExitCode.Clean);
+    assert.deepEqual(publishedLock(sb.remote).deletions, [], "a live skill was tombstoned");
+    assert.ok(publishes(sb.remote, "caveman"), "the ref for a live skill was dropped");
+    assert.ok(
+      remoteFiles(sb.remote).some((f) => f.startsWith("skills/caveman/")),
+      "the bytes of a live skill were deleted from the shared repo",
+    );
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("C2 — apply --prune leaves a re-created skill alone, valid confirm and all", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+
+    const b = secondHome(sb);
+    await init({ repo: sb.remote }, quiet);
+    await apply({}, quiet, noPackages);
+
+    useHome(sb.home);
+    await apply({}, quiet, noPackages);
+    rmSync(skillDir(sb.home, "caveman"), { recursive: true, force: true });
+    await push(quiet, { prune: true, confirm: machineId(sb.home) });
+
+    // B carries the deletion out, which drops the baseline with the bytes
+    useHome(b);
+    assert.equal(
+      await apply({ prune: true, confirm: machineId(b) }, quiet, noPackages),
+      ExitCode.Clean,
+    );
+    assert.ok(!existsSync(skillDir(b, "caveman")), "prune left the bytes behind");
+
+    // ...and then the name is reused. No baseline = new content, the rule `mergeUnion` applies
+    // at push time. Without it `apply --prune` destroyed exactly what `push` would republish.
+    writeSkill(b, "caveman", "# authored fresh under a reused name\n");
+    assert.equal(
+      await apply({ prune: true, confirm: machineId(b) }, quiet, noPackages),
+      ExitCode.Clean,
+    );
+    assert.equal(
+      readFileSync(join(skillDir(b, "caveman"), "SKILL.md"), "utf8"),
+      "# authored fresh under a reused name\n",
+      "apply --prune destroyed content it never installed",
+    );
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("C3 — a prune push that spends its retry budget still forgets the baseline", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+    await apply({}, quiet, noPackages);
+    rmSync(skillDir(sb.home, "caveman"), { recursive: true, force: true });
+
+    // the tombstone commits locally, the push never lands
+    rejectPushes(sb.remote);
+    assert.equal(
+      await push(quiet, { prune: true, confirm: machineId(sb.home) }),
+      ExitCode.Conflict,
+    );
+    allowPushes(sb.remote);
+    assert.equal(await push(quiet), ExitCode.Clean, "the stranded commit never went out");
+
+    // Deriving the forget-list from this run's `deletions` left the baseline forever: the next
+    // run recomputes `gone` as empty, so the name stayed suppressed and could never come back.
+    writeSkill(sb.home, "caveman", "# back for real\n");
+    assert.equal(await push(quiet), ExitCode.Clean);
+    assert.ok(publishes(sb.remote, "caveman"), "the tombstone suppressed the name forever");
+    assert.deepEqual(publishedLock(sb.remote).deletions, [], "the tombstone outlived its skill");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("H1 — a plain push from a machine that still holds a pruned skill restores nothing", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+
+    const b = secondHome(sb);
+    await init({ repo: sb.remote }, quiet);
+    await apply({}, quiet, noPackages);
+
+    useHome(sb.home);
+    await apply({}, quiet, noPackages);
+    rmSync(skillDir(sb.home, "caveman"), { recursive: true, force: true });
+    await push(quiet, { prune: true, confirm: machineId(sb.home) });
+    assert.ok(!remoteFiles(sb.remote).some((f) => f.startsWith("skills/caveman/")));
+
+    // B never pruned, so it still holds the bytes. `writeSkillBytes` was unconditional over
+    // `shared`, so an ORDINARY push put them back — the ref stayed hidden, so the repo silently
+    // re-accumulated files the tombstone merely conceals, including anything pruned BECAUSE it
+    // should not be shared. The lock alone cannot witness this.
+    useHome(b);
+    await apply({}, quiet, noPackages); // additive: B pulls the tombstone and keeps the bytes
+    assert.equal(await push(quiet), ExitCode.Clean);
+    assert.ok(
+      !remoteFiles(sb.remote).some((f) => f.startsWith("skills/caveman/")),
+      "a plain push restored the pruned bytes",
+    );
+    assert.ok(!publishes(sb.remote, "caveman"), "B's push resurrected the ref");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("H2 — one removal throwing does not strand the baselines of the ones that worked", async () => {
+  const sb = sandbox();
+  let locked: string | undefined;
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+
+    const b = secondHome(sb);
+    await init({ repo: sb.remote }, quiet);
+    await apply({}, quiet, noPackages);
+
+    // TWO deletions, because the defect is what the FIRST one leaves behind when the second
+    // throws: unwrapped, the exception escaped through the mutex before `manifest.write` ran,
+    // so the skill that was successfully removed kept a baseline naming bytes that were gone —
+    // unrepublishable, and invisible to every command since `readDestination` skips absent names.
+    useHome(sb.home);
+    await apply({}, quiet, noPackages);
+    for (const name of ["caveman", "humanizer"]) {
+      rmSync(skillDir(sb.home, name), { recursive: true, force: true });
+    }
+    await push(quiet, { prune: true, confirm: machineId(sb.home) });
+
+    // a read-only skill dir is EACCES on its own contents — the shape of EPERM/EBUSY/a foreign
+    // mount. Only this one fails; the store dir stays writable so the other removal lands.
+    useHome(b);
+    locked = skillDir(b, "caveman");
+    chmodSync(locked, 0o500);
+    const code = await apply({ prune: true, confirm: machineId(b) }, quiet, noPackages);
+    chmodSync(locked, 0o700);
+    locked = undefined;
+
+    assert.equal(code, ExitCode.Drift, "a failed removal reported as a clean run");
+    const held = JSON.parse(readFileSync(join(b, ".agentbase", "result-manifest.json"), "utf8")) as {
+      lastApplied: Record<string, string>;
+      failed: { name: string }[];
+    };
+
+    // the one that worked: bytes AND baseline both gone, together
+    assert.ok(!existsSync(skillDir(b, "humanizer")), "the removal that could land did not");
+    assert.equal(
+      held.lastApplied.humanizer,
+      undefined,
+      "a baseline outlived its bytes — the name can never be republished",
+    );
+
+    // the one that threw: bytes AND baseline both kept, and it is reported rather than silent
+    assert.ok(existsSync(join(skillDir(b, "caveman"), "SKILL.md")), "it destroyed what it could not");
+    assert.ok(held.lastApplied.caveman !== undefined, "the baseline went while the bytes stayed");
+    assert.ok(held.failed.some((f) => f.name === "caveman"), "a failed removal went unrecorded");
+  } finally {
+    if (locked) chmodSync(locked, 0o700);
+    sb.cleanup();
+  }
+});
+
+test("H3 — apply --prune reports a link it does not own instead of claiming the removal", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+
+    const b = secondHome(sb);
+    await init({ repo: sb.remote }, quiet);
+    await apply({}, quiet, noPackages);
+
+    useHome(sb.home);
+    await apply({}, quiet, noPackages);
+    rmSync(skillDir(sb.home, "caveman"), { recursive: true, force: true });
+    await push(quiet, { prune: true, confirm: machineId(sb.home) });
+
+    // someone replaced our symlink with a real directory of their own
+    useHome(b);
+    rmSync(claudeLink(b, "caveman"), { recursive: true, force: true });
+    mkdirSync(claudeLink(b, "caveman"), { recursive: true });
+    writeFileSync(join(claudeLink(b, "caveman"), "SKILL.md"), "# not ours\n");
+
+    const r = recorder();
+    // Drift, not Clean: the removal did not happen, so the run has nothing clean to report —
+    // which is what stops `doctor` from saying `ok` over a skill that is still live.
+    assert.equal(await apply({ prune: true, confirm: machineId(b) }, r.log, noPackages), ExitCode.Drift);
+    assert.ok(
+      r.lines.some((l) => l.startsWith("! skip") && l.includes("caveman")),
+      `a removal it did not make was reported as done: ${r.lines.join(" | ")}`,
+    );
+    assert.ok(
+      existsSync(join(claudeLink(b, "caveman"), "SKILL.md")),
+      "apply destroyed a directory it does not own",
+    );
+    assert.ok(existsSync(skillDir(b, "caveman")), "the store dir went while the live copy stayed");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("L — status names a pending removal instead of offering to publish it", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+
+    const b = secondHome(sb);
+    await init({ repo: sb.remote }, quiet);
+    await apply({}, quiet, noPackages);
+
+    useHome(sb.home);
+    await apply({}, quiet, noPackages);
+    rmSync(skillDir(sb.home, "caveman"), { recursive: true, force: true });
+    await push(quiet, { prune: true, confirm: machineId(sb.home) });
+
+    // B holds the skill and its baseline, so the tombstone is pending here. A tombstoned name is
+    // absent from `lock.skills`, so `diff` called it `added` and status offered to publish a
+    // skill the lock says is dead — while reporting the store `clean`.
+    useHome(b);
+    await apply({}, quiet, noPackages);
+    const r = recorder();
+    const code = await status({}, r.log);
+    assert.ok(
+      !r.lines.some((l) => l.includes("^ publish") && l.includes("caveman")),
+      `status offered to publish an already-dead skill: ${r.lines.join(" | ")}`,
+    );
+    assert.ok(
+      r.lines.some((l) => l.startsWith("- remove") && l.includes("caveman")),
+      `status never mentioned the pending removal: ${r.lines.join(" | ")}`,
+    );
+    assert.equal(code, ExitCode.Drift, "a pending removal reported as a clean store");
   } finally {
     sb.cleanup();
   }

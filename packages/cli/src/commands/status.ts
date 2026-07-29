@@ -85,6 +85,24 @@ export async function status(opts: StatusOptions = {}, log = console.log): Promi
   );
   const outgoing = lockfile.diff(lock, local);
 
+  //    A tombstoned skill is absent from `lock.skills`, so `diff` calls it `added` and this
+  //    command offered to publish an already-dead name. `lockfile.tombstones` is the same
+  //    computation `push` runs, so the two cannot disagree about which names are buried — and a
+  //    tombstone whose skill is held WITHOUT a baseline is retired there, meaning `push` really
+  //    would republish it and `^ publish` is right. → LOG#^review-block-on-removal
+  const buried = lockfile.tombstones(
+    shared.map((s) => s.name),
+    [],
+    lock.deletions,
+    new Set(Object.keys(baselines)),
+  );
+  const publishable = outgoing.skills.added.filter((s) => !buried.has(s.name));
+  // The removals `apply --prune` would carry out here — same two filters apply uses, because
+  // this command promises it cannot answer differently about the same store.
+  const pendingDeletions = lock.deletions.filter(
+    (d) => store.skillPresent(d.name, paths) && baselines[d.name] !== undefined,
+  );
+
   // 3. the fork axis — local bytes vs their declared origin, for everything the lock names
   //    and this machine actually holds. Same destination as the plan, deliberately: a skill the
   //    planner is about to install cannot be one the fork axis silently omits.
@@ -103,7 +121,7 @@ export async function status(opts: StatusOptions = {}, log = console.log): Promi
   const divergence = await git.aheadBehind(cfg.repoPath);
 
   const pushCount =
-    outgoing.skills.added.length +
+    publishable.length +
     outgoing.plugins.added.length +
     outgoing.marketplaces.added.length;
   // An unknown divergence is not a clean one. `?? 0` read a clone with no tracking ref as even
@@ -115,6 +133,9 @@ export async function status(opts: StatusOptions = {}, log = console.log): Promi
     pluginOps.length === 0 &&
     pushCount === 0 &&
     failed.length === 0 &&
+    // `apply --dry-run` counts these into `Drift`; a green `status` beside a drifting `apply`
+    // is the false green this axis exists to refuse.
+    pendingDeletions.length === 0 &&
     divergence !== undefined &&
     divergence.ahead === 0 &&
     divergence.behind === 0;
@@ -142,12 +163,15 @@ export async function status(opts: StatusOptions = {}, log = console.log): Promi
             packages: pluginOps.map((o) => ({ kind: o.kind, name: o.name })),
           },
           push: {
-            skills: outgoing.skills.added.map((s) => s.name),
+            skills: publishable.map((s) => s.name),
             plugins: outgoing.plugins.added.map((p) => `${p.name}@${p.marketplace}`),
             marketplaces: outgoing.marketplaces.added.map((m) => m.name),
           },
           fork,
-          pending: { failed },
+          pending: {
+            failed,
+            deletions: pendingDeletions.map((d) => ({ name: d.name, by: d.by, at: d.at })),
+          },
         },
         null,
         2,
@@ -158,13 +182,18 @@ export async function status(opts: StatusOptions = {}, log = console.log): Promi
 
   log(`repo    ${await git.head(cfg.repoPath)} on ${await git.currentBranch(cfg.repoPath)} · ${renderDivergence(divergence)}`);
   log(`apply   ${tally(ops)}${pluginOps.length > 0 ? ` · ${pluginOps.length} package` : ""}`);
-  log(`push    ${pushCount === 0 ? "nothing to publish" : `${pushCount} new (${outgoing.skills.added.length} skill · ${outgoing.plugins.added.length} plugin · ${outgoing.marketplaces.added.length} marketplace)`}`);
+  log(`push    ${pushCount === 0 ? "nothing to publish" : `${pushCount} new (${publishable.length} skill · ${outgoing.plugins.added.length} plugin · ${outgoing.marketplaces.added.length} marketplace)`}`);
   log(`fork    ${forkLine(fork)}`);
-  log(`pending ${failed.length === 0 ? "none" : `${failed.length} failed`}`);
+  const pendingBits = [
+    failed.length > 0 ? `${failed.length} failed` : "",
+    pendingDeletions.length > 0 ? `${pendingDeletions.length} removal` : "",
+  ].filter(Boolean);
+  log(`pending ${pendingBits.length === 0 ? "none" : pendingBits.join(" · ")}`);
 
   if (ops.length > 0) log(applyPlan.render(ops));
   for (const o of pluginOps) log(`+ ${o.kind.padEnd(11)} ${o.name}`);
-  for (const s of outgoing.skills.added) log(`^ publish   ${s.name}`);
+  for (const s of publishable) log(`^ publish   ${s.name}`);
+  for (const d of pendingDeletions) log(`- remove    ${d.name}  (deleted on ${d.by})`);
   for (const f of failed) log(`! failed    ${f.name}  (${f.error})`);
 
   return clean ? ExitCode.Clean : ExitCode.Drift;

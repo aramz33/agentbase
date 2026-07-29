@@ -105,12 +105,26 @@ export function hashSkillDir(dir: string): string {
 }
 
 /**
+ * Is this skill in the store — whatever kind of entry it is?
+ *
+ * `existsSync` follows links deliberately. `readSkills` filters on `isDirectory()`, which a
+ * symlinked entry answers false to; that is right for *enumeration* (it mirrors what `push`
+ * would carry) and wrong for every question of the shape "is it still there", because that
+ * answer decides whether a name gets tombstoned. Asking `readSkills` cost us both directions
+ * at once: `push --prune` tombstoned a live symlinked skill and dropped its bytes, while
+ * `apply --prune` could neither remove nor report the same one. → LOG#^review-block-on-removal
+ */
+export function skillPresent(name: string, paths: StorePaths): boolean {
+  return existsSync(join(paths.agentsSkills, name));
+}
+
+/**
  * The planner's destination half: what this machine holds for everything the lock names.
  *
  * One reading, three callers. `apply`, `status` and `sync` each grew their own copy of this
  * loop and they had already diverged — `status` filtered through `readSkills`, whose
  * `isDirectory()` answers false for a symlinked store entry, so the same store produced a
- * different plan depending on which command asked. Presence is `existsSync`: a skill that is
+ * different plan depending on which command asked. Presence is `skillPresent`: a skill that is
  * there is there, whatever kind of entry it is.
  *
  * `knownHashes` exists for `status` alone, which hashes the whole store once for three
@@ -125,7 +139,7 @@ export function readDestination(
   const dest = new Map<string, DestinationSkill>();
   for (const ref of refs) {
     const dir = join(paths.agentsSkills, ref.name);
-    if (!existsSync(dir)) continue; // absent → the planner installs
+    if (!skillPresent(ref.name, paths)) continue; // absent → the planner installs
     dest.set(ref.name, {
       diskHash: knownHashes?.get(ref.name) ?? hashSkillDir(dir),
       lastAppliedHash: baselines[ref.name],
@@ -263,11 +277,18 @@ export function readMarketplaceDirs(paths: StorePaths): string[] {
  * either — it leaves the link dangling and `doctor` reports it, which is the same treatment
  * apply already gives that case rather than repairing someone else's artifact.
  */
-export function removeSkill(name: string, paths: StorePaths): void {
-  if (inspectLink(name, paths) === "ok") {
+export function removeSkill(name: string, paths: StorePaths): "removed" | "skipped" {
+  const link = inspectLink(name, paths);
+  // Anything that is neither our own link nor nothing at all belongs to someone else: a real
+  // dir, a link pointing elsewhere. Dropping the store dir under it would leave the skill live
+  // in `~/.claude` while apply reported it gone, and `doctor` would still say `ok`. Leaving the
+  // bytes is defensible; claiming the removal is not. → LOG#^review-block-on-removal
+  if (link !== "ok" && link !== "missing") return "skipped";
+  if (link === "ok") {
     rmSync(join(paths.claudeSkills, name), { recursive: true, force: true });
   }
   rmSync(join(paths.agentsSkills, name), { recursive: true, force: true });
+  return "removed";
 }
 
 export function readState(paths: StorePaths): StoreState {
