@@ -387,6 +387,12 @@ test("C2 — apply --prune leaves a re-created skill alone, valid confirm and al
       await apply({ prune: true, confirm: machineId(b) }, quiet, noPackages),
       ExitCode.Clean,
     );
+    // Before the read, or the regression is a bare ENOENT from `readFileSync` and the diagnosis
+    // below never evaluates — the failure names the mechanism, not just the missing file.
+    assert.ok(
+      existsSync(join(skillDir(b, "caveman"), "SKILL.md")),
+      "apply --prune destroyed content it never installed",
+    );
     assert.equal(
       readFileSync(join(skillDir(b, "caveman"), "SKILL.md"), "utf8"),
       "# authored fresh under a reused name\n",
@@ -556,7 +562,7 @@ test("H2 — one removal throwing does not strand the baselines of the ones that
   }
 });
 
-test("H3 — apply --prune reports a link it does not own instead of claiming the removal", async () => {
+test("H3 — apply --prune reports a divergent dir it does not own instead of claiming the removal", async () => {
   const sb = sandbox();
   try {
     seedStore(sb.home);
@@ -667,6 +673,12 @@ test("C3 — an idle push still forgets: nothing-to-commit is the only exit a qu
     assert.equal(
       await apply({ prune: true, confirm: machineId(b) }, quiet, noPackages),
       ExitCode.Clean,
+    );
+    // Same reason as C2's: without this the regression reads as a missing file, not a stale
+    // baseline letting --prune through.
+    assert.ok(
+      existsSync(join(skillDir(b, "caveman"), "SKILL.md")),
+      "a stale baseline let apply --prune destroy freshly authored content",
     );
     assert.equal(
       readFileSync(join(skillDir(b, "caveman"), "SKILL.md"), "utf8"),
@@ -883,6 +895,117 @@ test("the store root gone is not a mass deletion — nothing is tombstoned blind
     renameSync(stash, join(sb.home, ".agents", "skills"));
     assert.equal(await push(quiet), ExitCode.Clean);
     assert.deepEqual(publishedLock(sb.remote).deletions, []);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+/*
+ * `removeSkill`'s skip set — `foreign | divergent | dangling` — is the guard between
+ * `apply --prune` and someone else's artifact, and only `divergent` had a test. The one above
+ * writes a real dir with different bytes, which `inspectLink` classifies `divergent`, never
+ * `foreign`: reducing the skip set to `{divergent}` alone left the whole suite green. So the
+ * case the function's own doc comment names — "a symlink into an Obsidian vault" — was the one
+ * nobody checked, and it is the shape the real store actually holds.
+ */
+
+/** A, then B: B ends up holding a skill A deleted, with the baseline that makes it prunable. */
+async function pendingRemovalOnB(sb: ReturnType<typeof sandbox>): Promise<string> {
+  seedStore(sb.home);
+  await init({ repo: sb.remote }, quiet);
+  await push(quiet);
+
+  const b = secondHome(sb);
+  await init({ repo: sb.remote }, quiet);
+  await apply({}, quiet, noPackages);
+
+  useHome(sb.home);
+  await apply({}, quiet, noPackages);
+  rmSync(skillDir(sb.home, "caveman"), { recursive: true, force: true });
+  await push(quiet, { prune: true, confirm: machineId(sb.home) });
+
+  useHome(b);
+  return b;
+}
+
+test("H3 — a foreign link is left alone: the Obsidian-vault shape the skip set exists for", async () => {
+  const sb = sandbox();
+  try {
+    const b = await pendingRemovalOnB(sb);
+
+    // the live entry points into a vault, outside both stores — `inspectLink` calls that
+    // `foreign`, and destroying it is not this tool's call
+    const vault = join(b, "vault", "caveman");
+    mkdirSync(vault, { recursive: true });
+    writeFileSync(join(vault, "SKILL.md"), "# lives in the vault\n");
+    rmSync(claudeLink(b, "caveman"), { recursive: true, force: true });
+    symlinkSync(vault, claudeLink(b, "caveman"));
+
+    // Damage first, exit code last: an unmessaged `assert.equal` on the code fires before every
+    // diagnostic assertion, so a regression reads as `1 !== 0` and names nothing.
+    const r = recorder();
+    const code = await apply({ prune: true, confirm: machineId(b) }, r.log, noPackages);
+    assert.ok(
+      existsSync(join(vault, "SKILL.md")),
+      "apply --prune deleted through a foreign link into content it does not own",
+    );
+    assert.ok(existsSync(skillDir(b, "caveman")), "the store dir went while the live copy stayed");
+    assert.ok(
+      r.lines.some((l) => l.startsWith("! skip") && l.includes("caveman")),
+      `a removal it did not make was reported as done: ${r.lines.join(" | ")}`,
+    );
+    assert.equal(code, ExitCode.Drift, "a skipped removal was reported as a clean run");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("H3 — a dangling link is left alone too: an unresolvable target is not permission to delete", async () => {
+  const sb = sandbox();
+  try {
+    const b = await pendingRemovalOnB(sb);
+
+    rmSync(claudeLink(b, "caveman"), { recursive: true, force: true });
+    symlinkSync(join(b, "never-mounted", "caveman"), claudeLink(b, "caveman"));
+
+    const r = recorder();
+    const code = await apply({ prune: true, confirm: machineId(b) }, r.log, noPackages);
+    assert.ok(
+      existsSync(skillDir(b, "caveman")),
+      "the store dir went on the word of a link that resolves to nothing",
+    );
+    assert.ok(
+      r.lines.some((l) => l.startsWith("! skip") && l.includes("caveman")),
+      `a removal it did not make was reported as done: ${r.lines.join(" | ")}`,
+    );
+    assert.equal(code, ExitCode.Drift, "a skipped removal was reported as a clean run");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("H3 — a stale link IS ours: apply's own writer replaces it, so --prune removes it", async () => {
+  const sb = sandbox();
+  try {
+    const b = await pendingRemovalOnB(sb);
+
+    // points inside a store we manage, just at the wrong entry — `ensureSymlink` overwrites
+    // this one, so refusing to remove it would bury the name on this machine forever
+    rmSync(claudeLink(b, "caveman"), { recursive: true, force: true });
+    symlinkSync(skillDir(b, "humanizer"), claudeLink(b, "caveman"));
+
+    const r = recorder();
+    const code = await apply({ prune: true, confirm: machineId(b) }, r.log, noPackages);
+    assert.ok(!existsSync(skillDir(b, "caveman")), "a stale link buried the name instead");
+    assert.ok(
+      existsSync(join(skillDir(b, "humanizer"), "SKILL.md")),
+      "removing the link deleted what it pointed at",
+    );
+    assert.ok(
+      !r.lines.some((l) => l.startsWith("! skip")),
+      `a link apply itself would replace was refused: ${r.lines.join(" | ")}`,
+    );
+    assert.equal(code, ExitCode.Clean, "a removal it did make was reported as drift");
   } finally {
     sb.cleanup();
   }
