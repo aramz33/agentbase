@@ -79,9 +79,22 @@ export async function push(
     //    Presence is `store.skillPresent`, NOT the enumeration `state.skills` came from:
     //    `readSkills` filters on `isDirectory()`, so a symlinked store entry read as deleted and
     //    this line tombstoned a skill that is still here. → LOG#^review-block-on-removal
-    const gone = (previous?.skills ?? [])
-      .map((s) => s.name)
-      .filter((name) => !store.skillPresent(name, paths) && heldBaselines.has(name));
+    //
+    //    Two guards on the absence itself, and this is the line that most needs them: `gone`
+    //    CREATES tombstones — the confirm screen, `removeSkillBytes`, and the refs `mergeUnion`
+    //    drops all read from it, so a false absence here is published to every machine as a
+    //    deletion. `forgettable` below carried the store-readable guard from the day it was
+    //    written; this line, which does strictly more damage, did not. → LOG#^prune-blind-absence
+    const gone = store.storeReadable(paths)
+      ? (previous?.skills ?? [])
+          .map((s) => s.name)
+          .filter(
+            (name) =>
+              store.absenceIsKnowable(name, paths) &&
+              !store.skillPresent(name, paths) &&
+              heldBaselines.has(name),
+          )
+      : [];
 
     let deletions: Deletion[] = [];
     if (gone.length > 0 && !opts.prune) {

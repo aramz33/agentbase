@@ -132,6 +132,24 @@ export function storeReadable(paths: StorePaths): boolean {
 }
 
 /**
+ * The same question one name down: can THIS name's absence be believed?
+ *
+ * `storeReadable` only catches the whole root going away. A single skill that is a symlink onto
+ * external media — the Obsidian-vault case `inspectLink` documents below — reads `skillPresent`
+ * false the moment its target is unreachable, while the root is perfectly readable. `push` then
+ * tombstones that one name and deletes its bytes everywhere, over a volume that was merely
+ * unmounted. An unknown absence is not a deletion, at either scale.
+ *
+ * Only `push` asks: it is the side that CREATES tombstones. `apply --prune` and `status` require
+ * presence before they remove, so a dangling link makes them skip — the safe direction already.
+ */
+export function absenceIsKnowable(name: string, paths: StorePaths): boolean {
+  const p = join(paths.agentsSkills, name);
+  // no entry at all → really gone · entry whose target resolves → present · dangling → unknown
+  return lstatSync(p, { throwIfNoEntry: false }) === undefined || existsSync(p);
+}
+
+/**
  * The planner's destination half: what this machine holds for everything the lock names.
  *
  * One reading, three callers. `apply`, `status` and `sync` each grew their own copy of this

@@ -827,3 +827,100 @@ test("L — --json carries the pending removal, and drops it from what push woul
     sb.cleanup();
   }
 });
+
+/*
+ * The two guards on `gone` — the line that CREATES tombstones. `forgettable` has carried the
+ * store-readable guard since it was written; this line, which publishes deletions to every
+ * machine rather than dropping a local baseline, did not. → LOG#^prune-blind-absence
+ *
+ * Separate tests on purpose: one expression, two guards, and a single test covering both is how
+ * H1's write-side filter ended up unwitnessable on this same branch.
+ */
+
+test("the store root gone is not a mass deletion — nothing is tombstoned blind", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+    // the baselines are what make every name look deliberately deleted once the root goes
+    await apply({}, quiet, noPackages);
+
+    // `~/.agents` on external media, unmounted. `~/.agentbase` is a different path and stays,
+    // so `manifest.baselines` still names every skill while every one of them reads absent.
+    const stash = join(sb.home, "unmounted");
+    renameSync(join(sb.home, ".agents", "skills"), stash);
+
+    const r = recorder();
+    assert.equal(await push(r.log), ExitCode.Clean);
+    assert.equal(
+      await push(quiet, { prune: true, confirm: machineId(sb.home) }),
+      ExitCode.Clean,
+    );
+
+    // The severe claim first, deliberately: the note below is a symptom, this is the damage.
+    // Asserted the other way round, a fix that only silenced the note would still look green.
+    assert.deepEqual(
+      publishedLock(sb.remote).deletions,
+      [],
+      "an unmounted volume was published as a deletion of every skill on the machine",
+    );
+    for (const name of A_SKILLS) {
+      assert.ok(publishes(sb.remote, name), `the ref for ${name} was dropped over a blind absence`);
+      assert.ok(
+        remoteFiles(sb.remote).some((f) => f.startsWith(`skills/${name}/`)),
+        `${name}'s bytes were deleted from the shared repo over a blind absence`,
+      );
+    }
+
+    // and the symptom that would have talked a user into running --prune in the first place
+    assert.ok(
+      !r.lines.some((l) => l.includes("deleted here")),
+      `an unreadable store was reported as deletions, recommending --prune: ${r.lines.join(" | ")}`,
+    );
+
+    // the volume comes back and nothing has to be re-published to recover
+    renameSync(stash, join(sb.home, ".agents", "skills"));
+    assert.equal(await push(quiet), ExitCode.Clean);
+    assert.deepEqual(publishedLock(sb.remote).deletions, []);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("a dangling symlink is an unreadable skill, not a deleted one", async () => {
+  const sb = sandbox();
+  try {
+    seedStore(sb.home);
+    await init({ repo: sb.remote }, quiet);
+    await push(quiet);
+    await apply({}, quiet, noPackages);
+
+    // caveman lives in an Obsidian vault that is not mounted right now: the store root is
+    // perfectly readable, so `storeReadable` says yes and only this one name reads absent.
+    symlinkify(sb.home, "caveman");
+    rmSync(join(sb.home, "elsewhere", "caveman"), { recursive: true, force: true });
+    assert.ok(!existsSync(skillDir(sb.home, "caveman")), "the link still resolves — no dangle");
+
+    // ...and in the same run, one skill really is deleted. Without it this test would pass for
+    // the trivial reason that the run pruned nothing at all.
+    rmSync(skillDir(sb.home, "humanizer"), { recursive: true, force: true });
+
+    assert.equal(
+      await push(quiet, { prune: true, confirm: machineId(sb.home) }),
+      ExitCode.Clean,
+    );
+    assert.deepEqual(
+      publishedLock(sb.remote).deletions.map((d) => d.name),
+      ["humanizer"],
+      "an unreachable symlink target was published as a deletion",
+    );
+    assert.ok(publishes(sb.remote, "caveman"), "the ref for an unreadable skill was dropped");
+    assert.ok(
+      remoteFiles(sb.remote).some((f) => f.startsWith("skills/caveman/")),
+      "the bytes of an unreadable skill were deleted from the shared repo",
+    );
+  } finally {
+    sb.cleanup();
+  }
+});
